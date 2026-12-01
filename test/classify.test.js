@@ -3,8 +3,10 @@ import assert from 'node:assert/strict';
 import {
   classifyFile,
   globToRegExp,
+  isDocumentPackage,
   libraryKind,
   libraryRole,
+  resolveKinds,
   shouldSkipDir,
 } from '../src/classify.js';
 
@@ -18,6 +20,34 @@ test('classifyFile recognises images, RAW and video case-insensitively', () => {
   assert.equal(classifyFile('README'), null);
   assert.equal(classifyFile('._IMG_0001.jpg'), null, 'AppleDouble files are ignored');
   assert.equal(classifyFile('IMG_0001.AAE'), null, 'edit sidecars are not photos');
+});
+
+test('classifyFile indexes documents and other files only when asked', () => {
+  assert.equal(classifyFile('Taxes 2009.pdf'), null);
+  assert.deepEqual(classifyFile('Taxes 2009.PDF', { documents: true }), {
+    ext: 'pdf',
+    kind: 'document',
+  });
+  assert.equal(classifyFile('backup.zip', { documents: true }), null);
+  assert.deepEqual(classifyFile('backup.zip', { all: true }), { ext: 'zip', kind: 'other' });
+  assert.deepEqual(classifyFile('Makefile', { all: true }), { ext: '', kind: 'other' });
+  assert.deepEqual(classifyFile('letter.docx', { all: true }), { ext: 'docx', kind: 'document' });
+  assert.deepEqual(classifyFile('clip.mov', { all: true, videos: false }), {
+    ext: 'mov',
+    kind: 'other',
+  });
+  assert.equal(classifyFile('.DS_Store', { all: true }), null);
+  assert.equal(classifyFile('._letter.docx', { all: true }), null);
+  assert.ok(isDocumentPackage('Budget.numbers'));
+  assert.ok(isDocumentPackage('Notes.rtfd'));
+  assert.ok(!isDocumentPackage('Pictures'));
+});
+
+test('resolveKinds defaults to media and validates names', () => {
+  assert.deepEqual(resolveKinds(undefined), ['image', 'raw', 'video']);
+  assert.deepEqual(resolveKinds(['document']), ['document']);
+  assert.equal(resolveKinds(['all']), null);
+  assert.throws(() => resolveKinds(['docs']), /Unknown kind "docs"/);
 });
 
 test('libraryKind detects Photos, iPhoto and Aperture libraries', () => {

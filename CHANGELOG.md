@@ -9,6 +9,8 @@ All notable changes to this project are documented here. The format follows
 ### Added
 
 - `--exclude <glob>` for `report` and `extract`; selection files record the excluded folders.
+- `scan --documents` and `scan --all-files` index documents and other files alongside photos;
+  `report` and `extract` take `--kind` and stay photos-only by default.
 
 ### Changed
 
@@ -20,6 +22,8 @@ All notable changes to this project are documented here. The format follows
 - Face-thumbnail crops inside Photos libraries are no longer indexed.
 - `report --bundle` now limits the totals and library list to that bundle too.
 - Ticking a folder with other rows beneath it selects only its own files.
+- `scan --rescan` now walks every directory again instead of skipping those seen by the
+  earlier scan.
 
 ## [0.1.0] - 2026-11-21
 

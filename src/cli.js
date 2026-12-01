@@ -44,6 +44,26 @@ function collect(v, prev = []) {
   return [...prev, v];
 }
 
+/**
+ * "document,other" -> ["document", "other"]; repeatable.
+ *
+ * @param {string} v
+ * @param {string[]} [prev]
+ */
+function commaList(v, prev = []) {
+  return [
+    ...prev,
+    ...v
+      .split(',')
+      .map((k) => k.trim().toLowerCase())
+      .filter(Boolean),
+  ];
+}
+
+const KIND_HELP =
+  'file kinds to include, comma-separated: image, raw, video, document, other or all ' +
+  '(default: image,raw,video)';
+
 const err = (/** @type {string} */ s) => process.stderr.write(`${s}\n`);
 const out = (/** @type {string} */ s) => process.stdout.write(`${s}\n`);
 
@@ -201,8 +221,10 @@ export function buildProgram() {
     )
     .option('--no-exif', 'skip reading EXIF dates and camera models')
     .option('--no-videos', 'ignore video files')
+    .option('--documents', 'also index documents (PDF, Word, Pages, spreadsheets, text, ...)')
+    .option('--all-files', 'index every file outside skipped folders (implies --documents)')
     .addOption(
-      new Option('--min-size <size>', 'ignore files smaller than this (e.g. 10k, 1M)')
+      new Option('--min-size <size>', 'ignore photos and videos smaller than this (e.g. 10k, 1M)')
         .default(10 * 1024, '10k')
         .argParser(parseSize),
     )
@@ -225,6 +247,8 @@ export function buildProgram() {
           concurrency: opts.concurrency,
           exif: opts.exif,
           videos: opts.videos,
+          documents: opts.documents,
+          all: opts.allFiles,
           minSize: opts.minSize,
           includeSystem: opts.includeSystem,
           excludes: (opts.exclude ?? []).map(globToRegExp),
@@ -267,10 +291,11 @@ export function buildProgram() {
       'leave out folders matching this relpath glob (repeatable)',
       collect,
     )
+    .option('--kind <kinds>', KIND_HELP, commaList)
     .option('--open', 'open the report in the default browser')
     .action(async (opts, cmd) => {
       const db = dbFrom(cmd);
-      const filter = { bundle: opts.bundle, excludes: opts.exclude };
+      const filter = { bundle: opts.bundle, excludes: opts.exclude, kinds: opts.kind };
       const html = renderReport(db, filter);
       fs.writeFileSync(opts.out, html);
       const s = summary(db, filter);
@@ -295,6 +320,7 @@ export function buildProgram() {
       'leave out folders matching this relpath glob (repeatable)',
       collect,
     )
+    .option('--kind <kinds>', KIND_HELP, commaList)
     .option('--originals-only', 'skip edited versions inside photo libraries')
     .option('--no-videos', 'skip video files')
     .option('-n, --dry-run', 'show what would be copied')
@@ -316,7 +342,11 @@ export function buildProgram() {
       for (const f of opts.folder ?? [])
         selection.push({ bundle: null, prefix: f.replace(/^\/+|\/+$/g, '') });
       if (!selection.length) throw new Error('Nothing selected: pass --folder or --select');
-      const files = selectFiles(db, row.id, row.name, selection, { ...opts, excludes });
+      const files = selectFiles(db, row.id, row.name, selection, {
+        ...opts,
+        excludes,
+        kinds: opts.kind,
+      });
       const total = files.reduce((a, f) => a + f.size, 0);
       err(`${files.length.toLocaleString('en-US')} files selected (${formatBytes(total)})`);
       if (opts.dryRun) {

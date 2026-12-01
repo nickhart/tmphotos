@@ -72,7 +72,7 @@ CREATE TABLE IF NOT EXISTS files (
   folder            TEXT NOT NULL,  -- dirname(relpath)
   name              TEXT NOT NULL,
   ext               TEXT NOT NULL,
-  kind              TEXT NOT NULL,  -- image | raw | video
+  kind              TEXT NOT NULL,  -- image | raw | video | document | other
   library_id        INTEGER REFERENCES libraries(id),
   role              TEXT,           -- original | edited (inside libraries)
   first_snapshot_id INTEGER NOT NULL REFERENCES snapshots(id),

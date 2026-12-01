@@ -146,7 +146,9 @@ and detaches it again afterwards (unless it was already attached or you pass `--
 | `-j, --concurrency <n>` | `8`     | Parallel directory listings                                    |
 | `--no-exif`             |         | Don't read EXIF capture dates and camera models                |
 | `--no-videos`           |         | Ignore video files                                             |
-| `--min-size <size>`     | `10k`   | Ignore smaller files (icons, thumbnails)                       |
+| `--documents`           |         | Also index documents (PDF, Word, Pages, spreadsheets, text)    |
+| `--all-files`           |         | Index every file outside skipped folders (implies documents)   |
+| `--min-size <size>`     | `10k`   | Ignore smaller photos and videos (icons, thumbnails)           |
 | `--include-system`      |         | Also walk `/System`, `/Applications`, `/Library`, `~/Library`  |
 | `--exclude <glob>`      |         | Skip matching directories, e.g. `'**/node_modules'`            |
 | `--fast-apfs`           |         | APFS: skip directories unchanged since an earlier snapshot     |
@@ -167,6 +169,7 @@ Writes a single self-contained HTML file (no network access needed to view it).
 | `-o, --out <file>` | `tmphotos-report.html` | Output path                 |
 | `--bundle <name>`  |                        | Only include this bundle    |
 | `--exclude <glob>` |                        | Leave out folders (repeat)  |
+| `--kind <kinds>`   | `image,raw,video`      | File kinds to include       |
 | `--open`           |                        | Open in the default browser |
 
 `--exclude` takes a path glob, for example to leave out code projects:
@@ -202,6 +205,7 @@ Copies the selected files to `<dir>/<bundle name>/<original path>`.
 | `--folder <prefix>` | Folder or library path from the report (repeatable) |
 | `--select <file>`   | Selection file downloaded from the report           |
 | `--exclude <glob>`  | Leave out folders matching this glob (repeatable)   |
+| `--kind <kinds>`    | File kinds to copy (default `image,raw,video`)      |
 | `--originals-only`  | Skip edited versions inside photo libraries         |
 | `--no-videos`       | Skip videos                                         |
 | `-n, --dry-run`     | List what would be copied                           |
@@ -262,7 +266,17 @@ camera), `walked_dirs` and `extractions`. Open it with any SQLite tool to run yo
   `resources/renders`) are indexed and marked _edited_, and thumbnails, previews, face crops and
   databases are skipped.
 
-Skipped by default: files under 10 KB, the volume's `/System`, `/Applications`, `/Library`,
+- **Documents** (with `--documents` or `--all-files`): pdf, doc, docx, rtf, txt, md, pages,
+  numbers, key, xls, xlsx, csv, ppt, pptx, OpenDocument, epub and similar. Document packages
+  (`.pages`, `.numbers`, `.key`, `.rtfd` folders) are indexed whole, as documents.
+- **Everything else** (with `--all-files`): indexed as kind _other_, except Finder clutter such
+  as `.DS_Store`.
+
+`report` and `extract` work with photos, RAW and video unless you pass `--kind`, for example
+`--kind document` or `--kind all`. To add documents to a bundle that was scanned for photos only,
+run `scan --rescan --all-files`.
+
+Skipped by default: photos and videos under 10 KB, the volume's `/System`, `/Applications`, `/Library`,
 `/private` and other system folders, each user's `~/Library` (caches, app data, Mail and
 Messages attachments: use `--include-system` to include them), app and framework bundles,
 `node_modules`, `.git`, caches, and `._` AppleDouble files.

@@ -3,7 +3,7 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { pipeline } from 'node:stream/promises';
-import { globToRegExp, isExcluded } from './classify.js';
+import { globToRegExp, isExcluded, resolveKinds } from './classify.js';
 import { mountRoot } from './config.js';
 import { mountApfsSnapshot, unmountPath } from './mount.js';
 
@@ -57,7 +57,8 @@ function trimSlashes(s) {
  * @param {number} bundleId
  * @param {string} bundleName
  * @param {{ bundle: string | null, prefix: string }[]} selection
- * @param {{ originalsOnly?: boolean, videos?: boolean, excludes?: string[] }} [opts]
+ * @param {{ originalsOnly?: boolean, videos?: boolean, excludes?: string[], kinds?: string[] }} [opts]
+ *   kinds: file kinds to include (default photos, RAW and video; "all" for everything)
  */
 export function selectFiles(db, bundleId, bundleName, selection, opts = {}) {
   const prefixes = selection
@@ -71,6 +72,7 @@ export function selectFiles(db, bundleId, bundleName, selection, opts = {}) {
      ORDER BY f.first_snapshot_id, f.relpath`,
   );
   const excludes = (opts.excludes ?? []).map(globToRegExp);
+  const kinds = resolveKinds(opts.kinds);
   /** @type {Map<number, any>} */
   const byId = new Map();
   for (const prefix of prefixes) {
@@ -82,6 +84,7 @@ export function selectFiles(db, bundleId, bundleName, selection, opts = {}) {
       if (isExcluded(row.relpath, excludes)) continue;
       if (opts.originalsOnly && row.role === 'edited') continue;
       if (opts.videos === false && row.kind === 'video') continue;
+      if (kinds && !kinds.includes(row.kind)) continue;
       byId.set(row.id, row);
     }
   }
