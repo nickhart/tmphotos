@@ -135,7 +135,11 @@ export function shouldSkipDir(parts, opts = {}) {
   const lower = name.toLowerCase();
   const rel = parts.join('/');
   if (opts.excludes?.some((re) => re.test(rel))) return true;
-  if (opts.insideLibrary) return LIBRARY_SKIP.has(lower);
+  if (opts.insideLibrary) {
+    // Photos keeps face-thumbnail crops in resources/media/face.
+    const faceTiles = /(^|\/)resources\/media\/face$/i.test(rel);
+    return faceTiles || LIBRARY_SKIP.has(lower);
+  }
   // parts[0] is the backed-up volume ("Macintosh HD"); parts[1] is its top level.
   if (!opts.includeSystem) {
     if (parts.length === 2 && SYSTEM_TOP.has(lower)) return true;
@@ -187,4 +191,19 @@ export function globToRegExp(glob) {
     else re += c.replace(/[.+^${}()|[\]\\]/g, '\\$&');
   }
   return new RegExp(`^${re}$`, 'i');
+}
+
+/**
+ * True when a file's folder, or any folder above it, matches an exclude
+ * pattern.
+ *
+ * @param {string} relpath file relpath
+ * @param {RegExp[]} excludes
+ */
+export function isExcluded(relpath, excludes) {
+  const parts = relpath.split('/').slice(0, -1);
+  return parts.some((_, i) => {
+    const dir = parts.slice(0, i + 1).join('/');
+    return excludes.some((re) => re.test(dir));
+  });
 }

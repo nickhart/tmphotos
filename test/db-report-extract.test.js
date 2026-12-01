@@ -8,10 +8,16 @@ import crypto from 'node:crypto';
 process.env.TMPHOTOS_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'tmphotos-home-'));
 
 const { openDb, upsertBundle } = await import('../src/db.js');
-const { buildGroups, renderReport, normalizeCamera, formatBytes } =
+const { buildGroups, renderReport, summary, normalizeCamera, formatBytes } =
   await import('../src/report.js');
-const { parseSelection, selectFiles, copyVerified, assertSafeTarget, sha256File } =
-  await import('../src/extract.js');
+const {
+  parseSelection,
+  parseSelectionExcludes,
+  selectFiles,
+  copyVerified,
+  assertSafeTarget,
+  sha256File,
+} = await import('../src/extract.js');
 const { parseSize } = await import('../src/cli.js');
 
 /** Seed an in-memory index with a few files. */
@@ -172,6 +178,33 @@ test('renderReport produces self-contained HTML with escaped data', () => {
   assert.match(html, /iPhoto Library/);
   assert.ok(!html.includes('</script><b>'), 'path cannot break out of the script tag');
   assert.ok(!/<script[^>]+src=/.test(html), 'no external scripts');
+});
+
+test('excluded folders are left out of the report, summary and selection', () => {
+  const { db, bundle } = seed();
+  const excludes = ['**/iPhoto Library'];
+  assert.equal(buildGroups(db, { excludes }).length, 2);
+  assert.equal(summary(db, { excludes }).files, summary(db).files - 2);
+  assert.equal(summary(db, { bundle: 'nope' }).files, 0);
+  assert.ok(
+    !renderReport(db, { excludes }).includes('"path":"HD/Users/a/Pictures/iPhoto Library"'),
+  );
+  const all = [{ bundle: null, prefix: 'HD' }];
+  assert.equal(
+    selectFiles(db, bundle.id, bundle.name, all, { excludes }).length,
+    selectFiles(db, bundle.id, bundle.name, all).length - 2,
+  );
+  assert.deepEqual(parseSelectionExcludes('# c\n!**/src\nHD\n'), ['**/src']);
+  assert.deepEqual(parseSelection('!**/src\nHD\n'), [{ bundle: null, prefix: 'HD' }]);
+});
+
+test('a "/." prefix selects only the files directly in a folder', () => {
+  const { db, bundle } = seed();
+  const pick = (/** @type {string} */ prefix) =>
+    selectFiles(db, bundle.id, bundle.name, [{ bundle: null, prefix }]).length;
+  assert.equal(pick('HD/Users/a/Pictures/.'), 0);
+  assert.equal(pick('HD/Users/a/Pictures/Trip/.'), 3);
+  assert.ok(pick('HD/Users/a/Pictures') > 0);
 });
 
 test('normalizeCamera and formatBytes', () => {

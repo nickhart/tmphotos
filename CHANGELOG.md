@@ -6,6 +6,21 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `--exclude <glob>` for `report` and `extract`; selection files record the excluded folders.
+
+### Changed
+
+- Report opens largest-first with shortened paths, a compact layout on tablets, remembered
+  ticks, and the bundle and library tables collapsed.
+
+### Fixed
+
+- Face-thumbnail crops inside Photos libraries are no longer indexed.
+- `report --bundle` now limits the totals and library list to that bundle too.
+- Ticking a folder with other rows beneath it selects only its own files.
+
 ## [0.1.0] - 2026-11-21
 
 ### Added

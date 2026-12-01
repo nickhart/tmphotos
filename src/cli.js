@@ -14,7 +14,7 @@ import {
 } from './mount.js';
 import { scanBundle, registerSnapshots } from './scan.js';
 import { renderReport, formatBytes, summary } from './report.js';
-import { extractFiles, parseSelection, selectFiles } from './extract.js';
+import { extractFiles, parseSelection, parseSelectionExcludes, selectFiles } from './extract.js';
 import { globToRegExp } from './classify.js';
 
 const pkg = JSON.parse(
@@ -262,12 +262,18 @@ export function buildProgram() {
     .description('write an HTML report of indexed photos grouped by folder')
     .option('-o, --out <file>', 'output file', 'tmphotos-report.html')
     .option('--bundle <name>', 'only include this bundle (file name)')
+    .option(
+      '--exclude <glob>',
+      'leave out folders matching this relpath glob (repeatable)',
+      collect,
+    )
     .option('--open', 'open the report in the default browser')
     .action(async (opts, cmd) => {
       const db = dbFrom(cmd);
-      const html = renderReport(db, { bundle: opts.bundle });
+      const filter = { bundle: opts.bundle, excludes: opts.exclude };
+      const html = renderReport(db, filter);
       fs.writeFileSync(opts.out, html);
-      const s = summary(db);
+      const s = summary(db, filter);
       out(
         `Wrote ${path.resolve(opts.out)} (${s.files.toLocaleString('en-US')} files, ${formatBytes(s.bytes)})`,
       );
@@ -284,6 +290,11 @@ export function buildProgram() {
     .requiredOption('--to <dir>', 'target directory')
     .option('--folder <prefix>', 'folder or library relpath to extract (repeatable)', collect)
     .option('--select <file>', 'selection file downloaded from the report')
+    .option(
+      '--exclude <glob>',
+      'leave out folders matching this relpath glob (repeatable)',
+      collect,
+    )
     .option('--originals-only', 'skip edited versions inside photo libraries')
     .option('--no-videos', 'skip video files')
     .option('-n, --dry-run', 'show what would be copied')
@@ -296,11 +307,16 @@ export function buildProgram() {
       if (!row) throw new Error(`${bundle} has not been scanned yet; run "tmphotos scan" first`);
       /** @type {{ bundle: string | null, prefix: string }[]} */
       const selection = [];
-      if (opts.select) selection.push(...parseSelection(fs.readFileSync(opts.select, 'utf8')));
+      const excludes = [...(opts.exclude ?? [])];
+      if (opts.select) {
+        const text = fs.readFileSync(opts.select, 'utf8');
+        selection.push(...parseSelection(text));
+        excludes.push(...parseSelectionExcludes(text));
+      }
       for (const f of opts.folder ?? [])
         selection.push({ bundle: null, prefix: f.replace(/^\/+|\/+$/g, '') });
       if (!selection.length) throw new Error('Nothing selected: pass --folder or --select');
-      const files = selectFiles(db, row.id, row.name, selection, opts);
+      const files = selectFiles(db, row.id, row.name, selection, { ...opts, excludes });
       const total = files.reduce((a, f) => a + f.size, 0);
       err(`${files.length.toLocaleString('en-US')} files selected (${formatBytes(total)})`);
       if (opts.dryRun) {

@@ -3,6 +3,7 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { pipeline } from 'node:stream/promises';
+import { globToRegExp, isExcluded } from './classify.js';
 import { mountRoot } from './config.js';
 import { mountApfsSnapshot, unmountPath } from './mount.js';
 
@@ -11,7 +12,9 @@ import { mountApfsSnapshot, unmountPath } from './mount.js';
 
 /**
  * Parse a selection file written by the report ("<bundle>\t<prefix>" per
- * line; a line without a tab is a prefix for every bundle; # comments).
+ * line; a line without a tab is a prefix for every bundle; # comments). A
+ * prefix ending in "/." means only the files directly in that folder. "!"
+ * lines are exclude globs, read by parseSelectionExcludes.
  *
  * @param {string} text
  * @returns {{ bundle: string | null, prefix: string }[]}
@@ -20,13 +23,26 @@ export function parseSelection(text) {
   const out = [];
   for (const raw of text.split(/\r?\n/)) {
     const line = raw.trim();
-    if (!line || line.startsWith('#')) continue;
+    if (!line || line.startsWith('#') || line.startsWith('!')) continue;
     const tab = line.indexOf('\t');
     if (tab >= 0)
       out.push({ bundle: line.slice(0, tab), prefix: trimSlashes(line.slice(tab + 1)) });
     else out.push({ bundle: null, prefix: trimSlashes(line) });
   }
   return out;
+}
+
+/**
+ * The exclude globs ("!<glob>" lines) in a selection file.
+ *
+ * @param {string} text
+ */
+export function parseSelectionExcludes(text) {
+  return text
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.startsWith('!'))
+    .map((l) => l.slice(1));
 }
 
 /** @param {string} s */
@@ -41,7 +57,7 @@ function trimSlashes(s) {
  * @param {number} bundleId
  * @param {string} bundleName
  * @param {{ bundle: string | null, prefix: string }[]} selection
- * @param {{ originalsOnly?: boolean, videos?: boolean }} [opts]
+ * @param {{ originalsOnly?: boolean, videos?: boolean, excludes?: string[] }} [opts]
  */
 export function selectFiles(db, bundleId, bundleName, selection, opts = {}) {
   const prefixes = selection
@@ -54,11 +70,16 @@ export function selectFiles(db, bundleId, bundleName, selection, opts = {}) {
      WHERE f.bundle_id = ? AND (f.folder = ? OR f.relpath LIKE ? ESCAPE '\\')
      ORDER BY f.first_snapshot_id, f.relpath`,
   );
+  const excludes = (opts.excludes ?? []).map(globToRegExp);
   /** @type {Map<number, any>} */
   const byId = new Map();
-  for (const p of prefixes) {
+  for (const prefix of prefixes) {
+    const direct = prefix.endsWith('/.');
+    const p = direct ? prefix.slice(0, -2) : prefix;
     const like = `${p.replace(/[\\%_]/g, (c) => `\\${c}`)}/%`;
     for (const row of /** @type {any[]} */ (stmt.all(bundleId, p, like))) {
+      if (direct && row.folder !== p) continue;
+      if (isExcluded(row.relpath, excludes)) continue;
       if (opts.originalsOnly && row.role === 'edited') continue;
       if (opts.videos === false && row.kind === 'video') continue;
       byId.set(row.id, row);

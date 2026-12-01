@@ -1,3 +1,5 @@
+import { globToRegExp, isExcluded } from './classify.js';
+
 /** @typedef {import('node:sqlite').DatabaseSync} DatabaseSync */
 
 /**
@@ -22,15 +24,37 @@
  */
 
 /**
+ * Limit queries to a bundle and/or hide excluded folders. Excluded file ids
+ * go in a temp table; the index itself is not changed.
+ *
+ * @param {DatabaseSync} db
+ * @param {{ bundle?: string, excludes?: string[] }} opts
+ */
+function fileFilter(db, opts) {
+  db.exec('CREATE TEMP TABLE IF NOT EXISTS hidden (id INTEGER PRIMARY KEY)');
+  db.exec('DELETE FROM temp.hidden');
+  const excludes = (opts.excludes ?? []).map(globToRegExp);
+  if (excludes.length) {
+    const ins = db.prepare('INSERT INTO temp.hidden (id) VALUES (?)');
+    for (const f of /** @type {any[]} */ (db.prepare('SELECT id, relpath FROM files').all())) {
+      if (isExcluded(f.relpath, excludes)) ins.run(f.id);
+    }
+  }
+  const clauses = ['f.id NOT IN (SELECT id FROM temp.hidden)'];
+  if (opts.bundle) clauses.push('f.bundle_id IN (SELECT id FROM bundles WHERE name = ?)');
+  return { sql: clauses.join(' AND '), params: opts.bundle ? [opts.bundle] : [] };
+}
+
+/**
  * Aggregate the index into folder / library groups.
  *
  * @param {DatabaseSync} db
- * @param {{ bundle?: string }} [opts] restrict to a bundle name
+ * @param {{ bundle?: string, excludes?: string[] }} [opts] restrict to a bundle
+ *   name; hide folders matching exclude globs
  * @returns {Group[]}
  */
 export function buildGroups(db, opts = {}) {
-  const where = opts.bundle ? 'WHERE b.name = ?' : '';
-  const params = opts.bundle ? [opts.bundle] : [];
+  const { sql, params } = fileFilter(db, opts);
   const rows = /** @type {any[]} */ (
     db
       .prepare(
@@ -54,7 +78,7 @@ export function buildGroups(db, opts = {}) {
          JOIN bundles b ON b.id = f.bundle_id
          JOIN snapshots s ON s.id = f.first_snapshot_id
          LEFT JOIN libraries l ON l.id = f.library_id
-         ${where}
+         WHERE ${sql}
          GROUP BY f.bundle_id, type, group_path
          ORDER BY b.name, group_path`,
       )
@@ -69,7 +93,7 @@ export function buildGroups(db, opts = {}) {
          FROM files f
          JOIN bundles b ON b.id = f.bundle_id
          LEFT JOIN libraries l ON l.id = f.library_id
-         ${where ? `${where} AND` : 'WHERE'} (f.camera_make IS NOT NULL OR f.camera_model IS NOT NULL)
+         WHERE ${sql} AND (f.camera_make IS NOT NULL OR f.camera_model IS NOT NULL)
          GROUP BY f.bundle_id, group_path, camera`,
       )
       .all(...params)
@@ -112,16 +136,18 @@ export function normalizeCamera(s) {
 
 /**
  * @param {DatabaseSync} db
+ * @param {{ bundle?: string, excludes?: string[] }} [opts]
  */
-export function summary(db) {
+export function summary(db, opts = {}) {
+  const { sql, params } = fileFilter(db, opts);
   const totals = /** @type {any} */ (
     db
       .prepare(
         `SELECT COUNT(*) AS files, COALESCE(SUM(size), 0) AS bytes,
                 SUM(kind = 'image') AS images, SUM(kind = 'raw') AS raws,
-                SUM(kind = 'video') AS videos FROM files`,
+                SUM(kind = 'video') AS videos FROM files f WHERE ${sql}`,
       )
-      .get()
+      .get(...params)
   );
   const bundles = /** @type {any[]} */ (
     db
@@ -131,19 +157,20 @@ export function summary(db) {
                 (SELECT COUNT(*) FROM snapshots s WHERE s.bundle_id = b.id AND s.status = 'done') AS scanned,
                 (SELECT MIN(name) FROM snapshots s WHERE s.bundle_id = b.id) AS oldest,
                 (SELECT MAX(name) FROM snapshots s WHERE s.bundle_id = b.id) AS newest,
-                (SELECT COUNT(*) FROM files f WHERE f.bundle_id = b.id) AS files
-         FROM bundles b ORDER BY b.name`,
+                (SELECT COUNT(*) FROM files f WHERE f.bundle_id = b.id AND ${sql}) AS files
+         FROM bundles b ${opts.bundle ? 'WHERE b.name = ?' : ''} ORDER BY b.name`,
       )
-      .all()
+      .all(...params, ...params)
   );
   const libraries = /** @type {any[]} */ (
     db
       .prepare(
         `SELECT b.name AS bundle, l.relpath, l.kind,
-                (SELECT COUNT(*) FROM files f WHERE f.library_id = l.id) AS files
-         FROM libraries l JOIN bundles b ON b.id = l.bundle_id ORDER BY b.name, l.relpath`,
+                (SELECT COUNT(*) FROM files f WHERE f.library_id = l.id AND ${sql}) AS files
+         FROM libraries l JOIN bundles b ON b.id = l.bundle_id
+         ${opts.bundle ? 'WHERE b.name = ?' : ''} ORDER BY b.name, l.relpath`,
       )
-      .all()
+      .all(...params, ...params)
   );
   return {
     files: Number(totals.files),
@@ -179,11 +206,22 @@ export function formatBytes(n) {
  * Render a self-contained HTML report.
  *
  * @param {DatabaseSync} db
- * @param {{ bundle?: string, generatedAt?: Date }} [opts]
+ * @param {{ bundle?: string, excludes?: string[], generatedAt?: Date }} [opts]
  */
 export function renderReport(db, opts = {}) {
   const groups = buildGroups(db, opts);
-  const sum = summary(db);
+  const sum = summary(db, opts);
+  // Show paths relative to the folder every group shares.
+  const split = groups.map((g) => g.path.split('/').slice(0, -1));
+  let common = split[0] ?? [];
+  for (const parts of split) {
+    let i = 0;
+    while (i < common.length && common[i] === parts[i]) i++;
+    common = common.slice(0, i);
+  }
+  const oneBundle = new Set(groups.map((g) => g.bundle)).size <= 1;
+  const autoDepth = common.length ? Math.min(common.length + 2, 8) : 0;
+  const excludeJson = JSON.stringify(opts.excludes ?? []).replace(/</g, '\\u003c');
   const generated = (opts.generatedAt ?? new Date()).toISOString().replace('T', ' ').slice(0, 19);
   // JSON inside <script>: escape "<" so a path containing "</script>" is inert.
   const data = JSON.stringify(groups).replace(/</g, '\\u003c');
@@ -231,9 +269,26 @@ select, button, input[type=number] { font:inherit; padding:6px 10px; border:1px 
 button.primary { background:var(--accent); color:#fff; border-color:var(--accent); }
 .tag { font-size:11px; padding:1px 6px; border-radius:6px; border:1px solid var(--line); color:var(--muted); margin-left:6px; }
 .cams { color:var(--muted); font-size:12px; }
+details { margin:16px 0; } summary { cursor:pointer; font-weight:600; padding:6px 0; }
+body.one-bundle .b { display:none; }
+.inside { color:var(--muted); font-size:12px; }
+#t tbody tr { cursor:pointer; }
+@media (max-width: 1200px) {
+  #t, #t tbody { display:block; }
+  #t thead { display:none; }
+  #t tbody tr { display:grid; grid-template-columns:36px auto auto 1fr; column-gap:10px; padding:10px 0; border-bottom:1px solid var(--line); }
+  #t tbody tr.lib { background:var(--lib); }
+  #t tbody td { display:block; border:0; padding:0; background:none; text-align:left; }
+  #t td.c { grid-row:1 / span 3; padding-left:6px; }
+  #t td.path { grid-column:2 / -1; grid-row:1; min-width:0; font-size:15px; font-weight:600; word-break:break-word; }
+  #t td.b { grid-column:2 / -1; color:var(--muted); font-size:12px; }
+  #t td.n, #t td.d { color:var(--muted); font-size:13px; }
+  #t td.e, #t td.cams { display:none; }
+  #t input[type=checkbox] { width:22px; height:22px; }
+}
 </style>
 </head>
-<body>
+<body class="${oneBundle ? 'one-bundle' : ''}">
 <main>
 <h1>Time Machine photo report</h1>
 <div class="muted">Generated ${esc(generated)} by tmphotos. Each unique file is counted once, however many snapshots contain it.</div>
@@ -246,6 +301,30 @@ button.primary { background:var(--accent); color:#fff; border-color:var(--accent
   <div class="card"><b>${sum.libraries.length}</b>photo libraries</div>
 </div>
 
+<h2>Folders</h2>
+${common.length ? `<div class="muted">Inside ${esc(common.join('/'))}/</div>` : ''}
+<div class="controls">
+  <input type="search" id="q" placeholder="Filter by path or camera…" aria-label="Filter">
+  <label>Roll up to depth <select id="depth"><option value="0">none</option>${[2, 3, 4, 5, 6, 7, 8]
+    .map((d) => `<option value="${d}"${d === autoDepth ? ' selected' : ''}>${d}</option>`)
+    .join('')}</select></label>
+  <label>Min files <input type="number" id="min" value="1" min="1" style="width:80px"></label>
+  <label>Sort <select id="sort"><option value="bytes">largest first</option><option value="files">most files</option><option value="path">by name</option></select></label>
+  <span id="selinfo" class="muted"></span>
+  <button id="dl" class="primary" disabled>Download selection</button>
+</div>
+<div class="wrap"><table id="t">
+<thead><tr>
+<th><input type="checkbox" id="all" aria-label="Select all visible"></th>
+<th data-k="bundle" class="b">Bundle</th><th data-k="path">Folder</th>
+<th data-k="files" class="n">Files</th><th data-k="bytes" class="n">Size</th>
+<th data-k="mtimeMin">File dates</th><th data-k="exifMin">EXIF dates</th><th>Cameras</th>
+</tr></thead>
+<tbody></tbody>
+</table></div>
+<p class="muted">Selected folders download as <code>selection.txt</code>; extract them with
+<code>tmphotos extract --select selection.txt --to /path/to/target</code>.</p>
+<details><summary>Bundles and photo libraries</summary>
 <h2>Bundles</h2>
 <div class="wrap"><table><thead><tr><th>Bundle</th><th>Format</th><th class="n">Scanned</th><th>Oldest</th><th>Newest</th><th class="n">Unique files</th></tr></thead><tbody>${bundleRows}</tbody></table></div>
 
@@ -254,41 +333,40 @@ ${
     ? `<h2>Photo libraries</h2><div class="wrap"><table><thead><tr><th>Bundle</th><th>Library</th><th>Kind</th><th class="n">Files</th></tr></thead><tbody>${libRows}</tbody></table></div>`
     : ''
 }
-
-<h2>Folders</h2>
-<div class="controls">
-  <input type="search" id="q" placeholder="Filter by path or camera…" aria-label="Filter">
-  <label>Roll up to depth <select id="depth"><option value="0">none</option>${[2, 3, 4, 5, 6, 7, 8]
-    .map((d) => `<option value="${d}">${d}</option>`)
-    .join('')}</select></label>
-  <label>Min files <input type="number" id="min" value="1" min="1" style="width:80px"></label>
-  <span id="selinfo" class="muted"></span>
-  <button id="dl" class="primary" disabled>Download selection</button>
-</div>
-<div class="wrap"><table id="t">
-<thead><tr>
-<th><input type="checkbox" id="all" aria-label="Select all visible"></th>
-<th data-k="bundle">Bundle</th><th data-k="path">Folder</th>
-<th data-k="files" class="n">Files</th><th data-k="bytes" class="n">Size</th>
-<th data-k="mtimeMin">File dates</th><th data-k="exifMin">EXIF dates</th><th>Cameras</th>
-</tr></thead>
-<tbody></tbody>
-</table></div>
-<p class="muted">Selected folders download as <code>selection.txt</code>; extract them with
-<code>tmphotos extract --select selection.txt --to /path/to/target</code>.</p>
+</details>
 </main>
 <script>
 const GROUPS = ${data};
+const EXCLUDES = ${excludeJson};
+const PREFIX = ${common.length};
 const fmtBytes = ${formatBytes.toString()};
 const $ = (s) => document.querySelector(s);
 const tbody = $('#t tbody');
+const STORE = 'tmphotos-selection';
 const selected = new Set();
-let sortKey = 'path', sortDir = 1, view = [];
+try { for (const k of JSON.parse(localStorage.getItem(STORE) || '[]')) selected.add(k); } catch {}
+const save = () => { try { localStorage.setItem(STORE, JSON.stringify([...selected])); } catch {} };
+let sortKey = 'bytes', sortDir = -1, view = [];
 const day = (ms) => ms == null ? '' : new Date(ms).toISOString().slice(0, 10);
 const range = (a, b) => !a ? '' : (a === b ? a : a + ' – ' + b);
 const escH = (s) => String(s).replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c]);
+// A row with other rows beneath it stands only for the files directly in it
+// ("path/."), so ticking it does not also take the folders listed separately.
+function keyed(rows) {
+  const parents = new Set();
+  for (const r of rows) {
+    const parts = r.path.split('/');
+    for (let i = 1; i < parts.length; i++) parents.add(r.bundle + '\\t' + parts.slice(0, i).join('/'));
+  }
+  for (const r of rows) {
+    const nested = parents.has(r.bundle + '\\t' + r.path);
+    r.nested = nested;
+    r.key = r.bundle + '\\t' + r.path + (nested ? '/.' : '');
+  }
+  return rows;
+}
 function rollup(depth) {
-  if (!depth) return GROUPS;
+  if (!depth) return keyed(GROUPS);
   const m = new Map();
   for (const g of GROUPS) {
     const parts = g.path.split('/');
@@ -303,7 +381,7 @@ function rollup(depth) {
     if (g.exifMax && (!r.exifMax || g.exifMax > r.exifMax)) r.exifMax = g.exifMax;
     for (const [c, n] of Object.entries(g.cameras)) r.cameras[c] = (r.cameras[c] || 0) + n;
   }
-  return [...m.values()];
+  return keyed([...m.values()]);
 }
 function render() {
   const q = $('#q').value.trim().toLowerCase();
@@ -312,35 +390,44 @@ function render() {
     (!q || (g.bundle + ' ' + g.path + ' ' + Object.keys(g.cameras).join(' ')).toLowerCase().includes(q)));
   view.sort((a, b) => { const x = a[sortKey], y = b[sortKey]; return (x < y ? -1 : x > y ? 1 : 0) * sortDir; });
   tbody.innerHTML = view.map((g, i) => {
-    const key = g.bundle + '\\t' + g.path;
+    const key = g.key;
+    const name = g.path.split('/').slice(PREFIX).join('/') || g.path;
     const cams = Object.entries(g.cameras).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([c, n]) => escH(c) + ' (' + n + ')').join(', ');
     const kinds = [g.images && g.images + ' img', g.raws && g.raws + ' raw', g.videos && g.videos + ' vid', g.edited && g.edited + ' edited'].filter(Boolean).join(' · ');
-    return '<tr class="' + (g.type === 'library' ? 'lib' : '') + '"><td><input type="checkbox" data-i="' + i + '"' + (selected.has(key) ? ' checked' : '') + '></td>' +
-      '<td>' + escH(g.bundle) + '</td><td class="path">' + escH(g.path) + (g.type === 'library' ? '<span class="tag">' + escH(g.libraryKind || 'library') + ' library</span>' : '') + '</td>' +
-      '<td class="n" title="' + kinds + '">' + g.files.toLocaleString('en-US') + '</td><td class="n">' + fmtBytes(g.bytes) + '</td>' +
-      '<td>' + range(day(g.mtimeMin), day(g.mtimeMax)) + '</td><td>' + range(g.exifMin && g.exifMin.slice(0, 10), g.exifMax && g.exifMax.slice(0, 10)) +
+    return '<tr class="' + (g.type === 'library' ? 'lib' : '') + '"><td class="c"><input type="checkbox" data-i="' + i + '"' + (selected.has(key) ? ' checked' : '') + '></td>' +
+      '<td class="b">' + escH(g.bundle) + '</td><td class="path">' + escH(name) + (g.type === 'library' ? '<span class="tag">' + escH(g.libraryKind || 'library') + ' library</span>' : '') +
+      (g.nested ? ' <span class="inside">(loose files only)</span>' : '') + '</td>' +
+      '<td class="n" title="' + kinds + '">' + g.files.toLocaleString('en-US') + ' files</td><td class="n">' + fmtBytes(g.bytes) + '</td>' +
+      '<td class="d">' + range(day(g.mtimeMin), day(g.mtimeMax)) + '</td><td class="e">' + range(g.exifMin && g.exifMin.slice(0, 10), g.exifMax && g.exifMax.slice(0, 10)) +
       (g.withExifDate && g.withExifDate < g.files ? ' <span class="muted">(' + g.withExifDate + ')</span>' : '') + '</td><td class="cams">' + cams + '</td></tr>';
   }).join('');
   updateSel();
 }
 function updateSel() {
   let n = 0, b = 0;
-  for (const g of rollup(Number($('#depth').value))) if (selected.has(g.bundle + '\\t' + g.path)) { n += g.files; b += g.bytes; }
+  for (const g of rollup(Number($('#depth').value))) if (selected.has(g.key)) { n += g.files; b += g.bytes; }
   $('#selinfo').textContent = selected.size ? selected.size + ' selected · ' + n.toLocaleString('en-US') + ' files · ' + fmtBytes(b) : '';
   $('#dl').disabled = !selected.size;
 }
 tbody.addEventListener('change', (e) => {
   const i = e.target.dataset.i; if (i == null) return;
-  const key = view[i].bundle + '\\t' + view[i].path;
-  e.target.checked ? selected.add(key) : selected.delete(key); updateSel();
+  const key = view[i].key;
+  e.target.checked ? selected.add(key) : selected.delete(key); save(); updateSel();
 });
-$('#all').addEventListener('change', (e) => { for (const g of view) { const k = g.bundle + '\\t' + g.path; e.target.checked ? selected.add(k) : selected.delete(k); } render(); });
+tbody.addEventListener('click', (e) => {
+  if (e.target.tagName === 'INPUT') return;
+  const box = e.target.closest('tr')?.querySelector('input');
+  if (box) box.click();
+});
+$('#all').addEventListener('change', (e) => { for (const g of view) e.target.checked ? selected.add(g.key) : selected.delete(g.key); save(); render(); });
 document.querySelectorAll('th[data-k]').forEach((th) => th.addEventListener('click', () => {
   const k = th.dataset.k; sortDir = sortKey === k ? -sortDir : (['files','bytes'].includes(k) ? -1 : 1); sortKey = k; render();
 }));
 for (const id of ['#q', '#min', '#depth']) $(id).addEventListener('input', render);
+$('#sort').addEventListener('input', (e) => { sortKey = e.target.value; sortDir = sortKey === 'path' ? 1 : -1; render(); });
 $('#dl').addEventListener('click', () => {
-  const text = '# tmphotos selection: <bundle>\\t<folder prefix>\\n' + [...selected].sort().join('\\n') + '\\n';
+  const text = ['# tmphotos selection: <bundle>\\t<folder prefix>; "!" lines are excluded folders',
+    ...EXCLUDES.map((x) => '!' + x), ...[...selected].sort()].join('\\n') + '\\n';
   const a = document.createElement('a');
   a.href = URL.createObjectURL(new Blob([text], { type: 'text/plain' }));
   a.download = 'selection.txt'; a.click(); URL.revokeObjectURL(a.href);

@@ -57,6 +57,8 @@ test('shouldSkipDir inside a library skips thumbnails and databases only', () =>
   assert.equal(inLib('database'), true);
   assert.equal(inLib('resources/derivatives'), true);
   assert.equal(inLib('resources/renders'), false);
+  assert.equal(inLib('X.photoslibrary/resources/media/face'), true);
+  assert.equal(inLib('X.photoslibrary/resources/media/master'), false);
 });
 
 test('libraryRole marks edited versions', () => {
