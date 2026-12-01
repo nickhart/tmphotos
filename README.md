@@ -166,19 +166,31 @@ Writes a single self-contained HTML file (no network access needed to view it).
 | ------------------ | ---------------------- | --------------------------- |
 | `-o, --out <file>` | `tmphotos-report.html` | Output path                 |
 | `--bundle <name>`  |                        | Only include this bundle    |
+| `--exclude <glob>` |                        | Leave out folders (repeat)  |
 | `--open`           |                        | Open in the default browser |
 
-The report shows totals, each bundle with its snapshot range, every photo library found, and a
-table of folders with:
+`--exclude` takes a path glob, for example to leave out code projects:
+
+```bash
+tmphotos report --bundle "Old Mac.sparsebundle" --exclude '**/Users/me/src' --exclude '**/node_modules'
+```
+
+The report lists folders, largest first, with:
 
 - unique file count (hover for the image / RAW / video / edited breakdown) and total size;
 - file modification date range;
 - EXIF capture date range (with how many files had one);
 - the most common cameras.
 
-You can filter by path or camera, sort any column, **roll folders up to a chosen depth**
-(e.g. depth 4 turns `Macintosh HD/Users/me/Pictures/*` into one row), tick rows, and download
-the ticked rows as `selection.txt` for `extract`.
+Bundles and photo libraries are summarized in a collapsed section below. On narrower screens
+(such as a tablet) each folder is shown as a compact, tappable entry. Paths are shown relative
+to the folder they all share.
+
+You can filter by path or camera, sort, **roll folders up to a chosen depth**, tick rows (ticks
+are remembered by the browser), and download the ticked rows as `selection.txt` for `extract`.
+The file records any `--exclude` globs, so excluded folders are never copied. A row marked
+"loose files only" selects just the files directly in that folder, not the folders listed
+separately beneath it.
 
 ### `tmphotos extract <bundle> --to <dir>`
 
@@ -189,6 +201,7 @@ Copies the selected files to `<dir>/<bundle name>/<original path>`.
 | `--to <dir>`        | Target directory (required)                         |
 | `--folder <prefix>` | Folder or library path from the report (repeatable) |
 | `--select <file>`   | Selection file downloaded from the report           |
+| `--exclude <glob>`  | Leave out folders matching this glob (repeatable)   |
 | `--originals-only`  | Skip edited versions inside photo libraries         |
 | `--no-videos`       | Skip videos                                         |
 | `-n, --dry-run`     | List what would be copied                           |
