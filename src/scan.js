@@ -11,6 +11,11 @@ import {
 import { readExif } from './exif.js';
 import { fullDiskAccessError, listSnapshots, mountApfsSnapshot, unmountPath } from './mount.js';
 
+/** Unreadable paths remembered per snapshot, to report without unbounded memory. */
+const MAX_UNREADABLE = 1000;
+/** Unreadable paths listed in the end-of-scan warning. */
+const SHOW_UNREADABLE = 10;
+
 /** @typedef {import('node:sqlite').DatabaseSync} DatabaseSync */
 /** @typedef {import('./mount.js').Attachment} Attachment */
 /** @typedef {import('./mount.js').Snapshot} Snapshot */
@@ -121,7 +126,43 @@ export async function scanBundle(db, att, opts = {}) {
       if (ourMount) await unmountPath(ourMount).catch(() => {});
     }
   }
+  reportUnreadable(results, log);
   return { snapshots: all.length, scanned: results, aborted: Boolean(opts.signal?.aborted) };
+}
+
+/**
+ * Warn about paths that couldn't be read, so missing folders aren't silent.
+ * The same folder usually fails in every snapshot, so list each path once.
+ *
+ * @param {{ snapshot: string, unreadable: Map<string, string> }[]} results
+ * @param {(msg: string) => void} log
+ */
+export function reportUnreadable(results, log) {
+  /** @type {Map<string, { code: string, snapshots: number }>} */
+  const paths = new Map();
+  for (const r of results) {
+    for (const [p, code] of r.unreadable) {
+      const seen = paths.get(p);
+      if (seen) seen.snapshots++;
+      else paths.set(p, { code, snapshots: 1 });
+    }
+  }
+  if (!paths.size) return;
+  const counts = new Map();
+  for (const { code } of paths.values()) counts.set(code, (counts.get(code) ?? 0) + 1);
+  const byCode = [...counts].map(([code, n]) => `${n} ${code}`).join(', ');
+  log(
+    `Warning: ${paths.size} path(s) could not be read (${byCode}); their contents are not indexed:`,
+  );
+  const sorted = [...paths].sort(
+    (a, b) => b[1].snapshots - a[1].snapshots || a[0].localeCompare(b[0]),
+  );
+  for (const [p, { code, snapshots }] of sorted.slice(0, SHOW_UNREADABLE)) {
+    log(
+      `  ${code}  ${p || '(snapshot root)'}  (${snapshots} snapshot${snapshots === 1 ? '' : 's'})`,
+    );
+  }
+  if (paths.size > SHOW_UNREADABLE) log(`  ... and ${paths.size - SHOW_UNREADABLE} more`);
 }
 
 /**
@@ -179,6 +220,18 @@ export async function scanSnapshot(db, att, snap, root, opts = {}) {
   };
 
   const stats = { dirs: 0, filesSeen: 0, filesNew: 0, dirsSkipped: 0, errors: 0 };
+  /** @type {Map<string, string>} relpath -> error code, for paths that couldn't be read */
+  const unreadable = new Map();
+  /**
+   * @param {string[]} parts
+   * @param {unknown} err
+   */
+  const failed = (parts, err) => {
+    stats.errors++;
+    if (unreadable.size < MAX_UNREADABLE) {
+      unreadable.set(parts.join('/'), /** @type {any} */ (err)?.code ?? 'error');
+    }
+  };
   const progress = (done = false) =>
     opts.onProgress?.({
       snapshot: snap.machine ? `${snap.machine}/${snap.name}` : snap.name,
@@ -239,7 +292,7 @@ export async function scanSnapshot(db, att, snap, root, opts = {}) {
         }
         throw err;
       }
-      stats.errors++;
+      failed(task.parts, err);
       return;
     }
     stats.dirs++;
@@ -284,8 +337,8 @@ export async function scanSnapshot(db, att, snap, root, opts = {}) {
       let st;
       try {
         st = await fsp.lstat(abs, { bigint: true });
-      } catch {
-        stats.errors++;
+      } catch (err) {
+        failed(parts, err);
         return;
       }
       const ino = st.ino;
@@ -321,8 +374,8 @@ export async function scanSnapshot(db, att, snap, root, opts = {}) {
     let st;
     try {
       st = await fsp.lstat(abs, { bigint: true });
-    } catch {
-      stats.errors++;
+    } catch (err) {
+      failed(parts, err);
       return;
     }
     const size = Number(st.size);
@@ -407,5 +460,5 @@ export async function scanSnapshot(db, att, snap, root, opts = {}) {
   );
   db.exec('COMMIT');
   progress(true);
-  return { snapshot: snap.name, finished, ...stats };
+  return { snapshot: snap.name, finished, ...stats, unreadable };
 }

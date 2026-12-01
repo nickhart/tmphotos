@@ -19,6 +19,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Backups made under a different user ID (another Mac, or a backup with an interrupted
+  journal that tmphotos mounts itself) no longer hide owner-only folders such as Documents,
+  Desktop and Pictures: every mount now ignores file ownership (`noowners`, `-owners off`).
+- `scan` ends with a warning listing paths it could not read, instead of only counting errors.
 - Face-thumbnail crops inside Photos libraries are no longer indexed.
 - `report --bundle` now limits the totals and library list to that bundle too.
 - Ticking a folder with other rows beneath it selects only its own files.
