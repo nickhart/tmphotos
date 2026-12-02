@@ -92,7 +92,10 @@ const cat = (/** @type {Partial<import('../src/triage.js').FileFacts>} */ f) =>
   applyRules(facts(f)).category;
 
 test('rules: a game archive with a raw extension is not a photo', () => {
-  assert.notEqual(cat({ key: '~/Documents/BioWare/Dragon Age/textures.erf', kind: 'raw' }), 'photos');
+  assert.notEqual(
+    cat({ key: '~/Documents/BioWare/Dragon Age/textures.erf', kind: 'raw' }),
+    'photos',
+  );
 });
 
 test('rules: what is kept', () => {

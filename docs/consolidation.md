@@ -3,7 +3,8 @@
 Design notes for turning a pile of old Time Machine backups (several machines, many
 snapshots each) into one deduplicated, well-organised archive. Status: inventory, classification,
 triage and planning are **implemented** (`classify`, `inspect`, `decide`, `decisions`,
-`report --plan`, `preserve`); extract with deduplication and `verify` are still **proposed**.
+`report --plan`, `preserve`), and so is the deduplicating copy (`consolidate`); `verify` is
+still **proposed**.
 
 ## Principles
 

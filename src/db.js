@@ -2,7 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import path from 'node:path';
 import fs from 'node:fs';
 
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS meta (
@@ -127,6 +127,22 @@ CREATE TABLE IF NOT EXISTS classes (
   source   TEXT NOT NULL    -- rule name, or "decision" when a decision applied
 );
 CREATE INDEX IF NOT EXISTS classes_key ON classes (home_key);
+
+-- \`consolidate\`: where each kept file goes in one merged folder tree, and
+-- what happened to it. Planned once per target so a stopped run resumes with
+-- the same names.
+CREATE TABLE IF NOT EXISTS consolidated (
+  target     TEXT NOT NULL,     -- absolute target directory
+  file_id    INTEGER NOT NULL REFERENCES files(id),
+  dest       TEXT,              -- path under target; null for status 'same'
+  status     TEXT NOT NULL,     -- planned | copied | linked | same | failed
+  source_id  INTEGER,           -- linked / same: the file whose copy it shares
+  sha256     TEXT,
+  error      TEXT,
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (target, file_id)
+);
+CREATE INDEX IF NOT EXISTS consolidated_sha ON consolidated (target, sha256);
 `;
 
 /**

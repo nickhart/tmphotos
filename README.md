@@ -238,6 +238,11 @@ Shows the index location, totals, scan progress per bundle and current mounts.
 Decide what to keep from many backups using only the index. See
 [Consolidating many backups](#consolidating-many-backups).
 
+### `tmphotos consolidate --to <dir>`
+
+Copy every kept file from all backups into one folder tree. See
+[Consolidating many backups](#consolidating-many-backups).
+
 ## How it works
 
 **HFS+ `.sparsebundle`** (network backups made before macOS 11): the image holds
@@ -373,7 +378,30 @@ backups or snapshots. That is an estimate: checksums confirm duplicates at copy 
 
 The project skill [`.claude/skills/archive-triage`](.claude/skills/archive-triage/SKILL.md) has
 Claude work through the undecided folders with you. Claude asks about anything unclear and records
-each answer. The design, including the copy and verify steps still to come, is in
+each answer.
+
+Once triage is done, `consolidate` copies the kept files into one tree laid out like a home folder
+(`Documents/…`, `Pictures/…`):
+
+```bash
+tmphotos consolidate --to "/Volumes/Drive/Archive" --dry-run   # plan: files and bytes per backup
+tmphotos consolidate --to "/Volumes/Drive/Archive"             # copy; run again to resume
+```
+
+- A file found in several backups is read once. For photos and videos, the same path and size is
+  enough, because their dates change when a library moves to another Mac. Other files must also
+  match in date.
+- When a path held different files over the years, the newest keeps the name and older versions
+  get their date: `Resume (2014-05-02).docx`.
+- Each file is copied with its dates and checked by SHA-256 against a re-read of the copy. Content
+  already copied under another path becomes a hard link. An older version identical to another
+  version of the same path is dropped.
+- Photo libraries become plain folders, such as `Photos Library (photoslibrary)`, since only their
+  photos are kept.
+- Progress is saved in the index, so a stopped run resumes with the same names.
+  `tmphotos-manifest.tsv` in the target lists every kept file, its checksum and where it came from.
+
+The design, including the verify step still to come, is in
 [docs/consolidation.md](docs/consolidation.md).
 
 ## Status and roadmap

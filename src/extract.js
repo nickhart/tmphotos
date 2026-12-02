@@ -186,6 +186,37 @@ function numbered(dest, n) {
 }
 
 /**
+ * Where one snapshot's files are: the dated folder of an HFS+ backup, or an
+ * APFS snapshot mounted read-only (ourMount is set when we mounted it, so the
+ * caller can unmount it when done).
+ *
+ * @param {Attachment} att
+ * @param {{ machine: string, snapshot_name: string, apfs_name: string | null }} row
+ * @returns {Promise<{ root: string, ourMount: string | null }>}
+ */
+export async function snapshotRoot(att, row) {
+  if (att.format === 'apfs') {
+    const m = await mountApfsSnapshot(att, {
+      machine: row.machine,
+      name: row.snapshot_name,
+      apfsName: row.apfs_name,
+      takenAt: null,
+      root: null,
+    });
+    return { root: m.root, ourMount: m.mountedByUs ? m.mountPoint : null };
+  }
+  return {
+    root: path.join(
+      /** @type {string} */ (att.mountPoint),
+      'Backups.backupdb',
+      row.machine,
+      row.snapshot_name,
+    ),
+    ourMount: null,
+  };
+}
+
+/**
  * @typedef {object} ExtractOptions
  * @property {string} target
  * @property {boolean} [dryRun]
@@ -239,29 +270,7 @@ export async function extractFiles(db, att, files, opts) {
 
   for (const [, group] of bySnap) {
     if (opts.signal?.aborted) break;
-    const first = group[0];
-    /** @type {string} */
-    let root;
-    /** @type {string | null} */
-    let ourMount = null;
-    if (att.format === 'apfs') {
-      const m = await mountApfsSnapshot(att, {
-        machine: first.machine,
-        name: first.snapshot_name,
-        apfsName: first.apfs_name,
-        takenAt: null,
-        root: null,
-      });
-      root = m.root;
-      if (m.mountedByUs) ourMount = m.mountPoint;
-    } else {
-      root = path.join(
-        /** @type {string} */ (att.mountPoint),
-        'Backups.backupdb',
-        first.machine,
-        first.snapshot_name,
-      );
-    }
+    const { root, ourMount } = await snapshotRoot(att, group[0]);
     try {
       for (const f of group) {
         if (opts.signal?.aborted) break;

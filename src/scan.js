@@ -18,7 +18,7 @@ const MAX_UNREADABLE = 1000;
  * is unreadable. EIO is also what a failing disk returns; stopping is right
  * then too, rather than reading on.
  */
-const SOURCE_LOST = new Set(['EIO', 'ENXIO', 'ENOTCONN', 'ETIMEDOUT', 'ESTALE', 'ENODEV']);
+export const SOURCE_LOST = new Set(['EIO', 'ENXIO', 'ENOTCONN', 'ETIMEDOUT', 'ESTALE', 'ENODEV']);
 /** Unreadable paths listed in the end-of-scan warning. */
 const SHOW_UNREADABLE = 10;
 

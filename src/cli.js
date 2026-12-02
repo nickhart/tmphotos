@@ -14,7 +14,19 @@ import {
 } from './mount.js';
 import { scanBundle, registerSnapshots } from './scan.js';
 import { renderReport, formatBytes, summary } from './report.js';
-import { extractFiles, parseSelection, parseSelectionExcludes, selectFiles } from './extract.js';
+import {
+  assertSafeTarget,
+  extractFiles,
+  parseSelection,
+  parseSelectionExcludes,
+  selectFiles,
+} from './extract.js';
+import {
+  consolidationStatus,
+  planConsolidation,
+  runConsolidation,
+  writeManifest,
+} from './consolidate.js';
 import { globToRegExp } from './classify.js';
 import {
   CATEGORIES,
@@ -406,6 +418,88 @@ export function buildProgram() {
       } finally {
         intr.dispose();
         await release();
+      }
+    });
+
+  program
+    .command('consolidate')
+    .description(
+      'copy every file triage keeps, from all backups, into one folder tree: each file once, ' +
+        'verified by checksum, duplicates hard-linked; resumes where it stopped',
+    )
+    .requiredOption('--to <dir>', 'target directory (e.g. a folder on an external drive)')
+    .option('--bundle <name>', 'only copy files from this bundle (file name; repeatable)', collect)
+    .option('-n, --dry-run', 'plan only: show what would be copied, write nothing')
+    .option('--keep-mounted', 'leave bundles attached when done')
+    .option('--password-stdin', 'read the encryption password from stdin (with one --bundle)')
+    .action(async (opts, cmd) => {
+      const db = dbFrom(cmd);
+      classifyIfNeeded(db);
+      const sources = /** @type {{ path: string }[]} */ (
+        db.prepare('SELECT path FROM bundles').all()
+      ).map((b) => b.path);
+      const target = assertSafeTarget(opts.to, sources);
+      const n = (/** @type {number} */ x) => x.toLocaleString('en-US');
+      const plan = planConsolidation(db, target, { dryRun: opts.dryRun });
+      if (plan.files) {
+        err(
+          `${opts.dryRun ? 'Would plan' : 'Planned'} ${n(plan.files)} kept files: ${n(plan.toCopy)} to copy ` +
+            `(${formatBytes(plan.bytes)}), ${n(plan.duplicates)} copies of those in other backups, ` +
+            `${n(plan.older)} older versions kept under dated names`,
+        );
+      }
+      if (opts.dryRun) {
+        for (const b of plan.byBundle)
+          out(
+            `  ${formatBytes(b.bytes).padStart(9)}  ${n(b.files).padStart(8)} files  ${b.bundle}`,
+          );
+        if (plan.examples.length) {
+          out('Older versions are named like:');
+          for (const e of plan.examples) out(`  ${e}`);
+        }
+        return;
+      }
+      if (opts.passwordStdin && (opts.bundle ?? []).length !== 1) {
+        throw new Error('--password-stdin needs exactly one --bundle');
+      }
+      const intr = interruptible();
+      const line = statusLine();
+      const started = Date.now();
+      try {
+        const res = await runConsolidation(db, target, {
+          bundles: opts.bundle,
+          signal: intr.signal,
+          attachBundle: (b) => ensureAttached(db, b.path, opts),
+          log: (m) => {
+            line.end();
+            err(m);
+          },
+          onProgress: (p) => {
+            const secs = (Date.now() - started) / 1000;
+            const rate = p.bytes / Math.max(secs, 1);
+            const left = rate > 0 ? (p.totalBytes - p.bytes) / rate : 0;
+            line.update(
+              `${n(p.done)}/${n(p.total)} files, ${formatBytes(p.bytes)}/${formatBytes(p.totalBytes)} ` +
+                `(${formatBytes(rate)}/s, ~${Math.round(left / 60)} min left) — ${n(p.copied)} copied, ` +
+                `${n(p.linked)} linked, ${n(p.same)} same, ${n(p.failed)} failed`,
+            );
+          },
+        });
+        line.end(
+          `${n(res.copied)} copied, ${n(res.linked)} hard-linked to identical files, ` +
+            `${n(res.same)} identical older versions dropped, ${n(res.failed)} failed`,
+        );
+        if (res.failed) process.exitCode = 1;
+        if (intr.signal.aborted) process.exitCode = 130;
+      } finally {
+        intr.dispose();
+        const manifest = writeManifest(db, target);
+        const st = consolidationStatus(db, target);
+        const left = (st.planned?.files ?? 0) + (st.failed?.files ?? 0);
+        err(
+          `Manifest: ${manifest}` +
+            (left ? `\n${n(left)} files still to copy; run the same command again to resume.` : ''),
+        );
       }
     });
 
