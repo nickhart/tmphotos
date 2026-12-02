@@ -19,6 +19,8 @@ All notable changes to this project are documented here. The format follows
 - `consolidate --to <dir>` copies every kept file from all backups into one home-folder tree:
   each file read once, checked by SHA-256, duplicates hard-linked, older versions under dated
   names, resumable, with a manifest.
+- `mount --snapshot <name|latest|date prefix>` mounts one snapshot for browsing (needed for APFS
+  backups), and `mount --open` opens it in Finder.
 - Project skill `.claude/skills/archive-triage` for working through undecided folders with Claude.
 
 ### Changed

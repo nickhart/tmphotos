@@ -126,10 +126,18 @@ Lists the `.sparsebundle` / `.backupbundle` files directly inside a directory.
 Attaches a bundle read-only, records it in the index, and lists its snapshots and their scan
 status.
 
-| Option             | Description                             |
-| ------------------ | --------------------------------------- |
-| `--password-stdin` | Read the encryption password from stdin |
-| `--json`           | Machine-readable output                 |
+| Option              | Description                                                                            |
+| ------------------- | -------------------------------------------------------------------------------------- |
+| `--snapshot <name>` | Make one snapshot browsable: `latest`, a full name, or a date prefix such as `2021-03` |
+| `--open`            | Open the backup, or the `--snapshot`, in Finder                                        |
+| `--password-stdin`  | Read the encryption password from stdin                                                |
+| `--json`            | Machine-readable output                                                                |
+
+To look around a backup yourself, `tmphotos mount <bundle> --snapshot latest --open` attaches it
+read-only and opens that backup in Finder. On APFS `.backupbundle` images each backup is a
+snapshot, which has to be mounted before it can be browsed; `--snapshot` does that. Don't
+double-click a bundle in Finder instead: macOS attaches it read-write. Run `tmphotos unmount --all`
+when done.
 
 Without `--password-stdin`, `hdiutil` asks for the password of an encrypted bundle itself (or
 uses one saved in your keychain).

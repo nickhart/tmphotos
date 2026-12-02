@@ -10,8 +10,11 @@ import {
   findAttached,
   findBundles,
   listSnapshots,
+  mountApfsSnapshot,
+  pickSnapshot,
   resolveBundlePath,
 } from './mount.js';
+import { run } from './exec.js';
 import { scanBundle, registerSnapshots } from './scan.js';
 import { renderReport, formatBytes, summary } from './report.js';
 import {
@@ -196,6 +199,11 @@ export function buildProgram() {
     .command('mount')
     .description('attach a bundle read-only and list its snapshots')
     .argument('<bundle>', 'path to a .sparsebundle or .backupbundle')
+    .option(
+      '--snapshot <name>',
+      'also make one snapshot browsable: "latest", a name, or a date prefix such as 2021-03',
+    )
+    .option('--open', 'open the backup (or the --snapshot) in Finder')
     .option('--password-stdin', 'read the encryption password from stdin')
     .option('--json', 'print JSON')
     .action(async (bundle, opts, cmd) => {
@@ -204,14 +212,29 @@ export function buildProgram() {
       const password = opts.passwordStdin ? await readStdin() : undefined;
       const att = await attach(db, bundle, { password });
       let snaps;
+      /** @type {{ name: string, path: string } | null} */
+      let browse = null;
       try {
-        snaps = registerSnapshots(db, att.bundle.id, await listSnapshots(att));
+        const listed = await listSnapshots(att);
+        snaps = registerSnapshots(db, att.bundle.id, listed);
+        if (opts.snapshot) {
+          const snap = pickSnapshot(listed, opts.snapshot);
+          const where =
+            att.format === 'apfs' ? (await mountApfsSnapshot(att, snap)).root : snap.root;
+          browse = { name: snap.name, path: /** @type {string} */ (where) };
+        }
       } catch (e) {
         if (!att.reused) await detach(db, att.bundle.path).catch(() => {});
         throw e;
       }
+      const openPath =
+        browse?.path ??
+        (att.format === 'hfs' && att.mountPoint
+          ? path.join(att.mountPoint, 'Backups.backupdb')
+          : att.mountPoint);
+      if (opts.open && openPath) await run('open', [openPath]);
       if (opts.json) {
-        out(JSON.stringify({ ...att, snapshots: snaps }, null, 2));
+        out(JSON.stringify({ ...att, snapshots: snaps, browse }, null, 2));
         return;
       }
       out(`${att.reused ? 'Already attached' : 'Attached'} ${att.bundle.path}`);
@@ -227,6 +250,11 @@ export function buildProgram() {
           `    ${s.machine ? `${s.machine}/` : ''}${s.name}  ${s.status === 'done' ? 'scanned' : s.status}`,
         );
       }
+      if (browse) out(`Snapshot ${browse.name} is at: ${browse.path}`);
+      else if (att.format === 'apfs') {
+        out('To browse a snapshot, run again with --snapshot latest (or a date) and --open.');
+      }
+      out('Read-only. When done: tmphotos unmount --all');
     });
 
   program

@@ -457,6 +457,29 @@ export function apfsSnapshotRoot(mountPoint, name) {
 }
 
 /**
+ * Pick a snapshot by name: "latest", an exact name, or a prefix such as
+ * "2021-03" (the latest snapshot that starts with it). Snapshots sort by name,
+ * which starts with the date.
+ *
+ * @param {Snapshot[]} snaps
+ * @param {string} wanted
+ * @returns {Snapshot}
+ */
+export function pickSnapshot(snaps, wanted) {
+  const sorted = [...snaps].sort((a, b) => a.name.localeCompare(b.name));
+  const w = wanted.trim();
+  const match =
+    w === 'latest' ? sorted : sorted.filter((s) => s.name === w || s.name.startsWith(w));
+  const snap = match.at(-1);
+  if (!snap) {
+    const names = sorted.map((s) => s.name);
+    const shown = names.length > 6 ? [...names.slice(0, 3), '...', ...names.slice(-3)] : names;
+    throw new Error(`No snapshot matches "${wanted}". Snapshots: ${shown.join(', ') || '(none)'}`);
+  }
+  return snap;
+}
+
+/**
  * Mount one APFS snapshot read-only (or reuse an existing mount).
  *
  * @param {Attachment} att
