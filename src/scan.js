@@ -13,6 +13,12 @@ import { fullDiskAccessError, listSnapshots, mountApfsSnapshot, unmountPath } fr
 
 /** Unreadable paths remembered per snapshot, to report without unbounded memory. */
 const MAX_UNREADABLE = 1000;
+/**
+ * Errors that mean the backup as a whole is unreachable, not that one folder
+ * is unreadable. EIO is also what a failing disk returns; stopping is right
+ * then too, rather than reading on.
+ */
+const SOURCE_LOST = new Set(['EIO', 'ENXIO', 'ENOTCONN', 'ETIMEDOUT', 'ESTALE', 'ENODEV']);
 /** Unreadable paths listed in the end-of-scan warning. */
 const SHOW_UNREADABLE = 10;
 
@@ -227,6 +233,17 @@ export async function scanSnapshot(db, att, snap, root, opts = {}) {
    * @param {unknown} err
    */
   const failed = (parts, err) => {
+    const code = /** @type {any} */ (err)?.code;
+    if (SOURCE_LOST.has(code)) {
+      // The backup itself went away (network share dropped, Mac slept, disk
+      // failed). Stop instead of finishing the snapshot with folders missing:
+      // it stays 'scanning' and is walked again on the next run.
+      throw new Error(
+        `Lost access to the backup while reading ${parts.join('/')} (${code}). ` +
+          'Check the share is mounted and run the same command again to resume.',
+        { cause: err },
+      );
+    }
     stats.errors++;
     if (unreadable.size < MAX_UNREADABLE) {
       unreadable.set(parts.join('/'), /** @type {any} */ (err)?.code ?? 'error');
