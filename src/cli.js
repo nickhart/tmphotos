@@ -16,6 +16,16 @@ import { scanBundle, registerSnapshots } from './scan.js';
 import { renderReport, formatBytes, summary } from './report.js';
 import { extractFiles, parseSelection, parseSelectionExcludes, selectFiles } from './extract.js';
 import { globToRegExp } from './classify.js';
+import {
+  CATEGORIES,
+  addDecision,
+  classifyAll,
+  ensureClassified,
+  listDecisions,
+  normalizePattern,
+  removeDecision,
+} from './triage.js';
+import { decisionImpact, folderGroups, inspectFolder, planSummary } from './plan.js';
 
 const pkg = JSON.parse(
   fs.readFileSync(new URL('../package.json', import.meta.url), { encoding: 'utf8' }),
@@ -293,8 +303,24 @@ export function buildProgram() {
     )
     .option('--kind <kinds>', KIND_HELP, commaList)
     .option('--open', 'open the report in the default browser')
+    .option('--plan', 'print the consolidation plan: totals per category, and undecided folders')
+    .addOption(
+      new Option('--depth <n>', 'with --plan: folder depth below ~ for undecided folders')
+        .default(2)
+        .argParser(parsePositiveInt),
+    )
+    .addOption(
+      new Option('--limit <n>', 'with --plan: how many undecided folders to list')
+        .default(30)
+        .argParser(parsePositiveInt),
+    )
+    .option('--json', 'with --plan: print JSON')
     .action(async (opts, cmd) => {
       const db = dbFrom(cmd);
+      if (opts.plan) {
+        printPlan(db, opts);
+        return;
+      }
       const filter = { bundle: opts.bundle, excludes: opts.exclude, kinds: opts.kind };
       const html = renderReport(db, filter);
       fs.writeFileSync(opts.out, html);
@@ -410,6 +436,178 @@ export function buildProgram() {
     });
 
   program
+    .command('classify')
+    .description(
+      'sort every indexed file into categories (keep / skip / ask) from rules and decisions',
+    )
+    .action((opts, cmd) => {
+      const db = dbFrom(cmd);
+      const line = statusLine();
+      const started = Date.now();
+      const r = classifyAll(db, {
+        onProgress: (done, total) =>
+          line.update(
+            `Classifying ${done.toLocaleString('en-US')}/${total.toLocaleString('en-US')}…`,
+          ),
+      });
+      line.end(
+        `Classified ${r.files.toLocaleString('en-US')} files in ` +
+          `${((Date.now() - started) / 1000).toFixed(1)}s (${r.codeRoots.toLocaleString('en-US')} ` +
+          `code project folders, ${r.decisions} decisions). See: tmphotos report --plan`,
+      );
+    });
+
+  program
+    .command('inspect')
+    .description('summarise a folder from the index, across every backup, for triage')
+    .argument('<folder>', 'home-relative folder, e.g. "~/Documents/Old Stuff" (or "/Users/Shared")')
+    .addOption(
+      new Option('--samples <n>', 'sample files to list').default(15).argParser(parsePositiveInt),
+    )
+    .option('--json', 'print JSON')
+    .action((folder, opts, cmd) => {
+      const db = dbFrom(cmd);
+      classifyIfNeeded(db);
+      const r = inspectFolder(db, folder, { samples: opts.samples });
+      if (opts.json) {
+        out(JSON.stringify(r, null, 2));
+        return;
+      }
+      if (!r.files) {
+        out(`Nothing indexed under ${normalizePattern(folder)}.`);
+        process.exitCode = 1;
+        return;
+      }
+      const n = (/** @type {number} */ x) => x.toLocaleString('en-US');
+      out(`${r.folder}`);
+      out(
+        `  ${n(r.files)} copies, ${formatBytes(r.bytes)}; about ${n(r.uniqueFiles)} unique ` +
+          `(${formatBytes(r.uniqueBytes)})`,
+      );
+      if (r.decision) {
+        out(
+          `  Decision: ${r.decision.action} (${r.decision.pattern}` +
+            `${r.decision.category ? `, ${r.decision.category}` : ''}` +
+            `${r.decision.reason ? `: ${r.decision.reason}` : ''})`,
+        );
+      }
+      out(
+        `  Found in: ${r.bundles.map((b) => `${b.name}${b.users.length ? ` (${b.users.join(', ')})` : ''}`).join('; ')}`,
+      );
+      out(`  Years: ${compactYears(r.years)}`);
+      out('  Categories:');
+      for (const a of r.actions) {
+        out(
+          `    ${a.action.padEnd(4)}  ${a.category.padEnd(16)} ${n(a.files).padStart(8)} files  ${formatBytes(a.bytes).padStart(9)}`,
+        );
+      }
+      out(`  Types: ${r.extensions.map((e) => `${e.ext} ${n(e.files)}`).join(', ')}`);
+      if (r.cameras.length)
+        out(`  Cameras: ${r.cameras.map((c) => `${c.camera} (${n(c.files)})`).join(', ')}`);
+      if (r.subfolders.length > 1 || r.subfolders[0]?.path !== '(files here)') {
+        out('  Subfolders (largest first):');
+        for (const s of r.subfolders) {
+          const acts = Object.entries(s.actions)
+            .map(([a, c]) => `${a} ${n(c)}`)
+            .join(', ');
+          out(
+            `    ${formatBytes(s.bytes).padStart(9)}  ${n(s.files).padStart(7)} files  ${s.path}  [${s.category}; ${acts}]`,
+          );
+        }
+      }
+      out('  Samples:');
+      for (const s of r.samples) {
+        out(
+          `    ${s.modified}  ${formatBytes(s.size).padStart(9)}  ${s.action} ${s.category}  ${s.key}`,
+        );
+      }
+    });
+
+  program
+    .command('decide')
+    .description('keep or skip everything matching a home-relative pattern, in every backup')
+    .argument(
+      '<pattern>',
+      'folder or glob, e.g. "~/Documents/workspace", "~/**/Podcasts", "~/Desktop/*.mov"',
+    )
+    .argument('<action>', 'keep or skip')
+    .option('--category <name>', `category to record (${Object.keys(CATEGORIES).join(', ')})`)
+    .option('--reason <text>', 'why, for later review')
+    .option('--by <who>', 'who decided (user or claude)', 'user')
+    .option(
+      '--no-classify',
+      "don't reclassify now (for batches; the next plan or inspect catches up)",
+    )
+    .action((pattern, action, opts, cmd) => {
+      const db = dbFrom(cmd);
+      const p = addDecision(db, {
+        pattern,
+        action,
+        category: opts.category,
+        reason: opts.reason,
+        by: opts.by,
+      });
+      if (!opts.classify) {
+        out(`${action === 'keep' ? 'Keep' : 'Skip'} ${p} (recorded; not yet applied)`);
+        return;
+      }
+      classifyIfNeeded(db);
+      const impact = decisionImpact(db, p);
+      out(
+        `${action === 'keep' ? 'Keep' : 'Skip'} ${p}: covers ${impact.files.toLocaleString('en-US')} ` +
+          `files (${formatBytes(impact.bytes)})` +
+          (impact.files ? '' : ' — nothing indexed matches yet (check the path with inspect)'),
+      );
+    });
+
+  program
+    .command('decisions')
+    .description('list triage decisions, or remove one')
+    .option('--remove <pattern>', 'remove the decision for this pattern')
+    .option('--json', 'print JSON')
+    .action((opts, cmd) => {
+      const db = dbFrom(cmd);
+      if (opts.remove) {
+        const ok = removeDecision(db, opts.remove);
+        out(
+          ok
+            ? `Removed ${normalizePattern(opts.remove)}`
+            : `No decision for ${normalizePattern(opts.remove)}`,
+        );
+        if (!ok) process.exitCode = 1;
+        else classifyIfNeeded(db);
+        return;
+      }
+      const list = listDecisions(db);
+      if (opts.json) {
+        out(JSON.stringify(list, null, 2));
+        return;
+      }
+      if (!list.length) out('No decisions yet.');
+      for (const d of list) {
+        out(
+          `${d.action.padEnd(4)}  ${d.pattern}${d.category ? `  [${d.category}]` : ''}` +
+            `${d.reason ? `  — ${d.reason}` : ''}  (${d.decided_by}, ${d.decided_at.slice(0, 10)})`,
+        );
+      }
+    });
+
+  program
+    .command('preserve')
+    .description('mark a backup as kept whole elsewhere, so consolidation leaves it out')
+    .argument('<bundle>', 'bundle file name, e.g. "Jennifer’s MacBook Pro.sparsebundle"')
+    .option('--undo', 'include it in consolidation again')
+    .action((bundle, opts, cmd) => {
+      const db = dbFrom(cmd);
+      const row = /** @type {any} */ (
+        db.prepare('SELECT * FROM bundles WHERE name = ? OR path = ?').get(bundle, bundle)
+      );
+      if (!row) throw new Error(`No indexed bundle named ${bundle}`);
+      db.prepare('UPDATE bundles SET preserve = ? WHERE id = ?').run(opts.undo ? 0 : 1, row.id);
+      out(`${row.name}: ${opts.undo ? 'included in' : 'left out of'} consolidation`);
+    });
+
+  program
     .command('status')
     .description('show indexed bundles, scan progress and current mounts')
     .action(async (opts, cmd) => {
@@ -430,6 +628,83 @@ export function buildProgram() {
     });
 
   return program;
+}
+
+/**
+ * Bring the classes table up to date, showing progress when it has to run.
+ *
+ * @param {import('node:sqlite').DatabaseSync} db
+ */
+function classifyIfNeeded(db) {
+  const line = statusLine();
+  const ran = ensureClassified(db, {
+    onProgress: (done, total) =>
+      line.update(`Classifying ${done.toLocaleString('en-US')}/${total.toLocaleString('en-US')}…`),
+  });
+  if (ran) line.end();
+}
+
+/**
+ * "1999 6, 2000 12, 2004–2006 30" from per-year counts.
+ *
+ * @param {{ year: number, files: number }[]} years
+ */
+function compactYears(years) {
+  if (!years.length) return '?';
+  const first = years[0].year;
+  const last = years[years.length - 1].year;
+  const peak = [...years].sort((a, b) => b.files - a.files).slice(0, 3);
+  return (
+    `${first === last ? first : `${first}–${last}`}; most in ` +
+    peak.map((y) => `${y.year} (${y.files.toLocaleString('en-US')})`).join(', ')
+  );
+}
+
+/**
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {{ depth: number, limit: number, json?: boolean }} opts
+ */
+function printPlan(db, opts) {
+  classifyIfNeeded(db);
+  const plan = planSummary(db);
+  const undecided = folderGroups(db, { action: 'ask', depth: opts.depth, limit: opts.limit });
+  if (opts.json) {
+    out(JSON.stringify({ ...plan, undecided }, null, 2));
+    return;
+  }
+  const n = (/** @type {number} */ x) => x.toLocaleString('en-US');
+  const row = (/** @type {string} */ a, /** @type {string} */ b, /** @type {any} */ r) =>
+    out(
+      `${a.padEnd(5)} ${b.padEnd(17)} ${n(r.files).padStart(10)} ${formatBytes(r.bytes).padStart(10)}` +
+        `   ${n(r.uniqueFiles).padStart(9)} ${formatBytes(r.uniqueBytes).padStart(10)}`,
+    );
+  out(
+    `${'Action'.padEnd(5)} ${'Category'.padEnd(17)} ${'copies'.padStart(10)} ${'size'.padStart(10)}   ${'unique'.padStart(9)} ${'unique sz'.padStart(10)}`,
+  );
+  let last = '';
+  for (const r of plan.rows) {
+    if (last && r.action !== last) out('');
+    last = r.action;
+    row(r.action, r.category, r);
+  }
+  out('');
+  for (const a of ['keep', 'ask', 'skip']) {
+    const t = plan.totals[a];
+    if (t) row(a, 'TOTAL', t);
+  }
+  if (undecided.length) {
+    out('');
+    out(`Largest undecided folders (inspect one with: tmphotos inspect "<folder>"):`);
+    for (const g of undecided) {
+      const cats = g.categories
+        .slice(0, 3)
+        .map((c) => `${c.category} ${n(c.files)}`)
+        .join(', ');
+      out(
+        `  ${formatBytes(g.uniqueBytes).padStart(9)}  ${n(g.uniqueFiles).padStart(7)} files  ${g.folder}  [${cats}]`,
+      );
+    }
+  }
 }
 
 /** @param {string[]} argv */

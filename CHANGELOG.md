@@ -11,6 +11,12 @@ All notable changes to this project are documented here. The format follows
 - `--exclude <glob>` for `report` and `extract`; selection files record the excluded folders.
 - `scan --documents` and `scan --all-files` index documents and other files alongside photos;
   `report` and `extract` take `--kind` and stay photos-only by default.
+- Triage for consolidating many backups: `classify` sorts every file into categories with keep /
+  skip / ask from rules; `decide` and `decisions` record and list keep or skip decisions on
+  home-relative patterns, which apply across every backup; `inspect` summarises a folder across
+  backups; `report --plan` shows totals with sizes after removing duplicates and lists the largest
+  undecided folders; `preserve` leaves out backups kept whole elsewhere.
+- Project skill `.claude/skills/archive-triage` for working through undecided folders with Claude.
 
 ### Changed
 
@@ -25,6 +31,7 @@ All notable changes to this project are documented here. The format follows
 - `scan` ends with a warning listing paths it could not read, instead of only counting errors.
 - `scan` stops when the backup becomes unreachable mid-walk (share dropped, Mac slept, I/O
   error) instead of marking the snapshot done with folders missing; rerunning resumes it.
+- Triage no longer treats `.erf` files without camera data (game archives) as raw photos.
 - Face-thumbnail crops inside Photos libraries are no longer indexed.
 - `report --bundle` now limits the totals and library list to that bundle too.
 - Ticking a folder with other rows beneath it selects only its own files.

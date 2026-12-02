@@ -36,6 +36,7 @@ Attached Old MacBook.sparsebundle read-only at ~/.tmphotos/mnt/Old MacBook/Time 
 - [Commands](#commands)
 - [How it works](#how-it-works)
 - [What gets indexed](#what-gets-indexed)
+- [Consolidating many backups](#consolidating-many-backups)
 - [Troubleshooting](#troubleshooting)
 - [Development](#development)
 - [Status and roadmap](#status-and-roadmap)
@@ -232,6 +233,11 @@ bundle tmphotos attached; `-f, --force` forces it if something still has files o
 
 Shows the index location, totals, scan progress per bundle and current mounts.
 
+### Triage: `classify`, `report --plan`, `inspect`, `decide`, `decisions`, `preserve`
+
+Decide what to keep from many backups using only the index. See
+[Consolidating many backups](#consolidating-many-backups).
+
 ## How it works
 
 **HFS+ `.sparsebundle`** (network backups made before macOS 11): the image holds
@@ -332,6 +338,43 @@ CI runs it on GitHub's macOS runners for Node 22 and 24.
 
 Contributions welcome: please open an issue first for anything large, and keep `npm run check`
 green.
+
+## Consolidating many backups
+
+With several Macs' backups indexed (`scan --all-files`), triage decides what is worth keeping
+before anything is copied. It works only from the index, so the backups aren't read again.
+
+Each file gets a **home-relative key**, such as `~/Documents/Taxes/2014.pdf`. The key is the same
+whichever Mac, user name, volume or snapshot the file came from, so one decision covers every copy.
+Rules give each file a category and an action:
+
+| Action | Categories                                                                                                        |
+| ------ | ----------------------------------------------------------------------------------------------------------------- |
+| keep   | photos (camera EXIF, photo libraries, camera folders), camera videos, tax, finance, writing, records              |
+| skip   | code projects, email, commercial media (iTunes, ripped music, e-books), app data, Trash, installers, system files |
+| ask    | disk images and VMs, archives, screenshots, images without camera data, other videos, recordings, unknown         |
+
+```bash
+tmphotos report --plan                    # totals per category, unique sizes, largest undecided folders
+tmphotos inspect "~/Documents/Old"        # one folder across all backups: types, years, cameras, subfolders
+tmphotos decide "~/Documents/Old/workspace" skip --category code --reason "Eclipse projects"
+tmphotos decide "~/Desktop/Novel" keep --category writing
+tmphotos decisions                        # list; --remove <pattern> to undo
+tmphotos preserve "Jennifer’s MacBook Pro.sparsebundle"   # kept whole elsewhere: leave it out
+```
+
+Patterns cover a folder and everything inside it, and may use `*` and `**`. The most specific
+decision wins, so a `keep` on a subfolder overrides a `skip` on its parent. Classification reruns
+automatically when files, decisions or rules change. A full index of about 1.1 million files
+classifies in about 10 seconds.
+
+"Unique" sizes count a file once when the same size, name and modification time appear in several
+backups or snapshots. That is an estimate: checksums confirm duplicates at copy time.
+
+The project skill [`.claude/skills/archive-triage`](.claude/skills/archive-triage/SKILL.md) has
+Claude work through the undecided folders with you. Claude asks about anything unclear and records
+each answer. The design, including the copy and verify steps still to come, is in
+[docs/consolidation.md](docs/consolidation.md).
 
 ## Status and roadmap
 
