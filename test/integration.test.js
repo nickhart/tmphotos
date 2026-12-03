@@ -175,6 +175,40 @@ test('integration: mount, scan, report, extract, unmount', { skip: !isMac }, asy
     );
   });
 
+  await t.test('a rescan with all files adds documents and other files', async () => {
+    const mediaBefore = /** @type {any} */ (
+      db.prepare("SELECT COUNT(*) n FROM files WHERE kind IN ('image', 'raw', 'video')").get()
+    ).n;
+    const res = await scanBundle(db, att, { rescan: true, all: true });
+    assert.equal(res.scanned.length, 2, 'both snapshots are walked again');
+    const byKind = /** @type {any[]} */ (
+      db
+        .prepare(
+          "SELECT kind, relpath FROM files WHERE kind IN ('document', 'other') ORDER BY relpath",
+        )
+        .all()
+    ).map((r) => `${r.kind} ${r.relpath.slice(HOME.length + 1)}`);
+    assert.deepEqual(byKind, [
+      'document Documents/Report.pages/Data/blob.dat',
+      'document Documents/Report.pages/Index.xml',
+      'other Documents/archive.zip',
+      'document Documents/notes.txt',
+    ]);
+    const mediaAfter = /** @type {any} */ (
+      db.prepare("SELECT COUNT(*) n FROM files WHERE kind IN ('image', 'raw', 'video')").get()
+    ).n;
+    assert.equal(mediaAfter, mediaBefore, 'photos are not indexed twice');
+
+    const photoGroups = buildGroups(db).map((g) => g.path);
+    assert.ok(!photoGroups.some((p) => p.includes('Documents')), 'photo report hides documents');
+    const docGroups = buildGroups(db, { kinds: ['document'] }).map((g) => g.path);
+    assert.ok(docGroups.includes(`${HOME}/Documents`));
+    const docs = selectFiles(db, att.bundle.id, att.bundle.name, [{ bundle: null, prefix: HOME }], {
+      kinds: ['document'],
+    });
+    assert.equal(docs.length, 3);
+  });
+
   await t.test('detach', async () => {
     const r = await detach(db, bundle);
     assert.equal(r.detached, true);

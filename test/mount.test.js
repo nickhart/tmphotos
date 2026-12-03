@@ -174,3 +174,24 @@ test('hasFullDiskAccess only reports false on EPERM', async () => {
   assert.equal(hasFullDiskAccess(fs.realpathSync(os.tmpdir())), true);
   assert.match(fullDiskAccessError('x').message, /Full Disk Access/);
 });
+
+test('pickSnapshot: latest, exact name, or the latest matching a date prefix', async () => {
+  const { pickSnapshot } = await import('../src/mount.js');
+  const snap = (/** @type {string} */ name) => ({
+    machine: 'Mac',
+    name,
+    apfsName: null,
+    takenAt: null,
+    root: `/r/${name}`,
+  });
+  const snaps = [
+    '2021-03-02-101500',
+    '2020-01-01-000000',
+    '2021-03-20-090000',
+    '2022-07-01-120000',
+  ].map(snap);
+  assert.equal(pickSnapshot(snaps, 'latest').name, '2022-07-01-120000');
+  assert.equal(pickSnapshot(snaps, '2020-01-01-000000').name, '2020-01-01-000000');
+  assert.equal(pickSnapshot(snaps, '2021-03').name, '2021-03-20-090000');
+  assert.throws(() => pickSnapshot(snaps, '2019'), /No snapshot matches "2019"/);
+});

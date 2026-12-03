@@ -172,6 +172,14 @@ export function bundleMountDir(bundlePath) {
 }
 
 /**
+ * Options for every volume and snapshot mount. `noowners` makes every file
+ * appear to belong to the current user: a backup made on another Mac, or by
+ * a user with a different user ID, keeps its owner-only folders (Documents,
+ * Desktop, Pictures, ...), and honouring that would hide them from the scan.
+ */
+const MOUNT_OPTS = 'rdonly,nobrowse,noowners';
+
+/**
  * Attach a bundle read-only. Never uses a shadow file, never verifies or fscks
  * (both could be slow and fsck could attempt repairs), never opens Finder.
  *
@@ -202,6 +210,9 @@ export async function attach(db, bundleArg, opts = {}) {
       '-noverify',
       '-noautofsck',
       '-noautoopen',
+      // See MOUNT_OPTS: ignore file ownership so owner-only folders are readable.
+      '-owners',
+      'off',
       '-mountroot',
       bundleMountDir(bundlePath),
       '-plist',
@@ -265,13 +276,13 @@ export async function mountHfsVolume(dev, root) {
   const dir = path.join(root, name.replace(/\//g, ':'));
   fs.mkdirSync(dir, { recursive: true });
   try {
-    await run('mount_hfs', ['-o', 'rdonly,nobrowse', dev, dir]);
+    await run('mount_hfs', ['-o', MOUNT_OPTS, dev, dir]);
     return { mountPoint: dir, journalIgnored: false };
   } catch (err) {
     if (isPermissionError(err)) throw fullDiskAccessError(dev, err);
   }
   try {
-    await run('mount_hfs', ['-j', '-o', 'rdonly,nobrowse', dev, dir]);
+    await run('mount_hfs', ['-j', '-o', MOUNT_OPTS, dev, dir]);
     return { mountPoint: dir, journalIgnored: true };
   } catch (err) {
     if (isPermissionError(err)) throw fullDiskAccessError(dev, err);
@@ -446,6 +457,29 @@ export function apfsSnapshotRoot(mountPoint, name) {
 }
 
 /**
+ * Pick a snapshot by name: "latest", an exact name, or a prefix such as
+ * "2021-03" (the latest snapshot that starts with it). Snapshots sort by name,
+ * which starts with the date.
+ *
+ * @param {Snapshot[]} snaps
+ * @param {string} wanted
+ * @returns {Snapshot}
+ */
+export function pickSnapshot(snaps, wanted) {
+  const sorted = [...snaps].sort((a, b) => a.name.localeCompare(b.name));
+  const w = wanted.trim();
+  const match =
+    w === 'latest' ? sorted : sorted.filter((s) => s.name === w || s.name.startsWith(w));
+  const snap = match.at(-1);
+  if (!snap) {
+    const names = sorted.map((s) => s.name);
+    const shown = names.length > 6 ? [...names.slice(0, 3), '...', ...names.slice(-3)] : names;
+    throw new Error(`No snapshot matches "${wanted}". Snapshots: ${shown.join(', ') || '(none)'}`);
+  }
+  return snap;
+}
+
+/**
  * Mount one APFS snapshot read-only (or reuse an existing mount).
  *
  * @param {Attachment} att
@@ -468,7 +502,7 @@ export async function mountApfsSnapshot(att, snap) {
   const dir = path.join(bundleMountDir(att.bundle.path), 'snapshots', snap.name);
   fs.mkdirSync(dir, { recursive: true });
   try {
-    await run('mount_apfs', ['-o', 'rdonly,nobrowse', '-s', snap.apfsName, att.volumeDev, dir]);
+    await run('mount_apfs', ['-o', MOUNT_OPTS, '-s', snap.apfsName, att.volumeDev, dir]);
   } catch (err) {
     if (err instanceof CommandError && /not permitted|permission denied/i.test(err.stderr)) {
       throw new Error(

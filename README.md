@@ -36,6 +36,7 @@ Attached Old MacBook.sparsebundle read-only at ~/.tmphotos/mnt/Old MacBook/Time 
 - [Commands](#commands)
 - [How it works](#how-it-works)
 - [What gets indexed](#what-gets-indexed)
+- [Consolidating many backups](#consolidating-many-backups)
 - [Troubleshooting](#troubleshooting)
 - [Development](#development)
 - [Status and roadmap](#status-and-roadmap)
@@ -125,10 +126,19 @@ Lists the `.sparsebundle` / `.backupbundle` files directly inside a directory.
 Attaches a bundle read-only, records it in the index, and lists its snapshots and their scan
 status.
 
-| Option             | Description                             |
-| ------------------ | --------------------------------------- |
-| `--password-stdin` | Read the encryption password from stdin |
-| `--json`           | Machine-readable output                 |
+| Option              | Description                                                                            |
+| ------------------- | -------------------------------------------------------------------------------------- |
+| `--snapshot <name>` | Make one snapshot browsable: `latest`, a full name, or a date prefix such as `2021-03` |
+| `--open`            | Open the backup, or the `--snapshot`, in Finder                                        |
+| `--reveal <path>`   | With `--snapshot`: show this file (path inside the snapshot) in Finder                 |
+| `--password-stdin`  | Read the encryption password from stdin                                                |
+| `--json`            | Machine-readable output                                                                |
+
+To look around a backup yourself, `tmphotos mount <bundle> --snapshot latest --open` attaches it
+read-only and opens that backup in Finder. On APFS `.backupbundle` images each backup is a
+snapshot, which has to be mounted before it can be browsed; `--snapshot` does that. Don't
+double-click a bundle in Finder instead: macOS attaches it read-write. Run `tmphotos unmount --all`
+when done.
 
 Without `--password-stdin`, `hdiutil` asks for the password of an encrypted bundle itself (or
 uses one saved in your keychain).
@@ -146,7 +156,9 @@ and detaches it again afterwards (unless it was already attached or you pass `--
 | `-j, --concurrency <n>` | `8`     | Parallel directory listings                                    |
 | `--no-exif`             |         | Don't read EXIF capture dates and camera models                |
 | `--no-videos`           |         | Ignore video files                                             |
-| `--min-size <size>`     | `10k`   | Ignore smaller files (icons, thumbnails)                       |
+| `--documents`           |         | Also index documents (PDF, Word, Pages, spreadsheets, text)    |
+| `--all-files`           |         | Index every file outside skipped folders (implies documents)   |
+| `--min-size <size>`     | `10k`   | Ignore smaller photos and videos (icons, thumbnails)           |
 | `--include-system`      |         | Also walk `/System`, `/Applications`, `/Library`, `~/Library`  |
 | `--exclude <glob>`      |         | Skip matching directories, e.g. `'**/node_modules'`            |
 | `--fast-apfs`           |         | APFS: skip directories unchanged since an earlier snapshot     |
@@ -167,6 +179,7 @@ Writes a single self-contained HTML file (no network access needed to view it).
 | `-o, --out <file>` | `tmphotos-report.html` | Output path                 |
 | `--bundle <name>`  |                        | Only include this bundle    |
 | `--exclude <glob>` |                        | Leave out folders (repeat)  |
+| `--kind <kinds>`   | `image,raw,video`      | File kinds to include       |
 | `--open`           |                        | Open in the default browser |
 
 `--exclude` takes a path glob, for example to leave out code projects:
@@ -202,6 +215,7 @@ Copies the selected files to `<dir>/<bundle name>/<original path>`.
 | `--folder <prefix>` | Folder or library path from the report (repeatable) |
 | `--select <file>`   | Selection file downloaded from the report           |
 | `--exclude <glob>`  | Leave out folders matching this glob (repeatable)   |
+| `--kind <kinds>`    | File kinds to copy (default `image,raw,video`)      |
 | `--originals-only`  | Skip edited versions inside photo libraries         |
 | `--no-videos`       | Skip videos                                         |
 | `-n, --dry-run`     | List what would be copied                           |
@@ -219,6 +233,29 @@ Re-running is safe: files already extracted are skipped. If a different file alr
 same name (e.g. two versions of `IMG_0002.jpg` from different snapshots) the newcomer becomes
 `IMG_0002 (1).jpg`. `extract` checks free space on the target before it starts.
 
+### `tmphotos find <pattern>`
+
+Searches the index by path or name and lists which backups hold each file, and in which
+snapshots. It reads only the index, so the backups don't need to be reachable, until you open one.
+
+```bash
+tmphotos find "Resume"                     # anywhere in the path, ignoring case
+tmphotos find "*Kodak*/*.jpg"              # * matches anything, slashes included; ? one character
+tmphotos find "~/Documents/Taxes"          # a home folder in every backup, whatever the user name
+tmphotos find "IMG_3958" --open 4          # attach result 4's backup read-only, show the file in Finder
+```
+
+| Option            | Description                                                      |
+| ----------------- | ---------------------------------------------------------------- |
+| `--backup <name>` | Only search this backup (part of its name)                       |
+| `--limit <n>`     | Show at most this many files (default 100)                       |
+| `--open <n>`      | Attach the backup holding result `n` and show the file in Finder |
+| `--json`          | Machine-readable output                                          |
+
+Each file is listed once per version (path, size and date), with whether triage keeps it, and a
+numbered line per backup that holds it. The backup stays attached after `--open` so you can look
+around; run `tmphotos unmount --all` when done.
+
 ### `tmphotos unmount [bundle]` (alias `detach`)
 
 Unmounts any APFS snapshots tmphotos mounted, then detaches the image. `--all` detaches every
@@ -227,6 +264,16 @@ bundle tmphotos attached; `-f, --force` forces it if something still has files o
 ### `tmphotos status`
 
 Shows the index location, totals, scan progress per bundle and current mounts.
+
+### Triage: `classify`, `report --plan`, `inspect`, `decide`, `decisions`, `preserve`
+
+Decide what to keep from many backups using only the index. See
+[Consolidating many backups](#consolidating-many-backups).
+
+### `tmphotos consolidate --to <dir>`
+
+Copy every kept file from all backups into one folder tree. See
+[Consolidating many backups](#consolidating-many-backups).
 
 ## How it works
 
@@ -262,7 +309,17 @@ camera), `walked_dirs` and `extractions`. Open it with any SQLite tool to run yo
   `resources/renders`) are indexed and marked _edited_, and thumbnails, previews, face crops and
   databases are skipped.
 
-Skipped by default: files under 10 KB, the volume's `/System`, `/Applications`, `/Library`,
+- **Documents** (with `--documents` or `--all-files`): pdf, doc, docx, rtf, txt, md, pages,
+  numbers, key, xls, xlsx, csv, ppt, pptx, OpenDocument, epub and similar. Document packages
+  (`.pages`, `.numbers`, `.key`, `.rtfd` folders) are indexed whole, as documents.
+- **Everything else** (with `--all-files`): indexed as kind _other_, except Finder clutter such
+  as `.DS_Store`.
+
+`report` and `extract` work with photos, RAW and video unless you pass `--kind`, for example
+`--kind document` or `--kind all`. To add documents to a bundle that was scanned for photos only,
+run `scan --rescan --all-files`.
+
+Skipped by default: photos and videos under 10 KB, the volume's `/System`, `/Applications`, `/Library`,
 `/private` and other system folders, each user's `~/Library` (caches, app data, Mail and
 Messages attachments: use `--include-system` to include them), app and framework bundles,
 `node_modules`, `.git`, caches, and `._` AppleDouble files.
@@ -318,6 +375,66 @@ CI runs it on GitHub's macOS runners for Node 22 and 24.
 
 Contributions welcome: please open an issue first for anything large, and keep `npm run check`
 green.
+
+## Consolidating many backups
+
+With several Macs' backups indexed (`scan --all-files`), triage decides what is worth keeping
+before anything is copied. It works only from the index, so the backups aren't read again.
+
+Each file gets a **home-relative key**, such as `~/Documents/Taxes/2014.pdf`. The key is the same
+whichever Mac, user name, volume or snapshot the file came from, so one decision covers every copy.
+Rules give each file a category and an action:
+
+| Action | Categories                                                                                                        |
+| ------ | ----------------------------------------------------------------------------------------------------------------- |
+| keep   | photos (camera EXIF, photo libraries, camera folders), camera videos, tax, finance, writing, records              |
+| skip   | code projects, email, commercial media (iTunes, ripped music, e-books), app data, Trash, installers, system files |
+| ask    | disk images and VMs, archives, screenshots, images without camera data, other videos, recordings, unknown         |
+
+```bash
+tmphotos report --plan                    # totals per category, unique sizes, largest undecided folders
+tmphotos inspect "~/Documents/Old"        # one folder across all backups: types, years, cameras, subfolders
+tmphotos decide "~/Documents/Old/workspace" skip --category code --reason "Eclipse projects"
+tmphotos decide "~/Desktop/Novel" keep --category writing
+tmphotos decisions                        # list; --remove <pattern> to undo
+tmphotos preserve "Jennifer’s MacBook Pro.sparsebundle"   # kept whole elsewhere: leave it out
+```
+
+Patterns cover a folder and everything inside it, and may use `*` and `**`. The most specific
+decision wins, so a `keep` on a subfolder overrides a `skip` on its parent. Classification reruns
+automatically when files, decisions or rules change. A full index of about 1.1 million files
+classifies in about 10 seconds.
+
+"Unique" sizes count a file once when the same size, name and modification time appear in several
+backups or snapshots. That is an estimate: checksums confirm duplicates at copy time.
+
+The project skill [`.claude/skills/archive-triage`](.claude/skills/archive-triage/SKILL.md) has
+Claude work through the undecided folders with you. Claude asks about anything unclear and records
+each answer.
+
+Once triage is done, `consolidate` copies the kept files into one tree laid out like a home folder
+(`Documents/…`, `Pictures/…`):
+
+```bash
+tmphotos consolidate --to "/Volumes/Drive/Archive" --dry-run   # plan: files and bytes per backup
+tmphotos consolidate --to "/Volumes/Drive/Archive"             # copy; run again to resume
+```
+
+- A file found in several backups is read once. For photos and videos, the same path and size is
+  enough, because their dates change when a library moves to another Mac. Other files must also
+  match in date.
+- When a path held different files over the years, the newest keeps the name and older versions
+  get their date: `Resume (2014-05-02).docx`.
+- Each file is copied with its dates and checked by SHA-256 against a re-read of the copy. Content
+  already copied under another path becomes a hard link. An older version identical to another
+  version of the same path is dropped.
+- Photo libraries become plain folders, such as `Photos Library (photoslibrary)`, since only their
+  photos are kept.
+- Progress is saved in the index, so a stopped run resumes with the same names.
+  `tmphotos-manifest.tsv` in the target lists every kept file, its checksum and where it came from.
+
+The design, including the verify step still to come, is in
+[docs/consolidation.md](docs/consolidation.md).
 
 ## Status and roadmap
 

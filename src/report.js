@@ -1,4 +1,4 @@
-import { globToRegExp, isExcluded } from './classify.js';
+import { globToRegExp, isExcluded, resolveKinds } from './classify.js';
 
 /** @typedef {import('node:sqlite').DatabaseSync} DatabaseSync */
 
@@ -28,7 +28,7 @@ import { globToRegExp, isExcluded } from './classify.js';
  * go in a temp table; the index itself is not changed.
  *
  * @param {DatabaseSync} db
- * @param {{ bundle?: string, excludes?: string[] }} opts
+ * @param {{ bundle?: string, excludes?: string[], kinds?: string[] }} opts
  */
 function fileFilter(db, opts) {
   db.exec('CREATE TEMP TABLE IF NOT EXISTS hidden (id INTEGER PRIMARY KEY)');
@@ -41,6 +41,9 @@ function fileFilter(db, opts) {
     }
   }
   const clauses = ['f.id NOT IN (SELECT id FROM temp.hidden)'];
+  const kinds = resolveKinds(opts.kinds);
+  // Inlined, not bound: callers reuse params for later placeholders.
+  if (kinds) clauses.push(`f.kind IN (${kinds.map((k) => `'${k}'`).join(', ')})`);
   if (opts.bundle) clauses.push('f.bundle_id IN (SELECT id FROM bundles WHERE name = ?)');
   return { sql: clauses.join(' AND '), params: opts.bundle ? [opts.bundle] : [] };
 }
@@ -49,7 +52,7 @@ function fileFilter(db, opts) {
  * Aggregate the index into folder / library groups.
  *
  * @param {DatabaseSync} db
- * @param {{ bundle?: string, excludes?: string[] }} [opts] restrict to a bundle
+ * @param {{ bundle?: string, excludes?: string[], kinds?: string[] }} [opts] restrict to a bundle
  *   name; hide folders matching exclude globs
  * @returns {Group[]}
  */
@@ -136,7 +139,7 @@ export function normalizeCamera(s) {
 
 /**
  * @param {DatabaseSync} db
- * @param {{ bundle?: string, excludes?: string[] }} [opts]
+ * @param {{ bundle?: string, excludes?: string[], kinds?: string[] }} [opts]
  */
 export function summary(db, opts = {}) {
   const { sql, params } = fileFilter(db, opts);
@@ -206,7 +209,7 @@ export function formatBytes(n) {
  * Render a self-contained HTML report.
  *
  * @param {DatabaseSync} db
- * @param {{ bundle?: string, excludes?: string[], generatedAt?: Date }} [opts]
+ * @param {{ bundle?: string, excludes?: string[], kinds?: string[], generatedAt?: Date }} [opts]
  */
 export function renderReport(db, opts = {}) {
   const groups = buildGroups(db, opts);

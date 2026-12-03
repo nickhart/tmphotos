@@ -7,6 +7,19 @@ export const RAW_EXTS = new Set(
   'cr2 cr3 crw nef nrw arw srf sr2 dng orf rw2 raf srw pef x3f 3fr erf kdc mrw rwl'.split(' '),
 );
 export const VIDEO_EXTS = new Set('mov mp4 m4v avi 3gp 3g2 mts m2ts mpg mpeg wmv mkv'.split(' '));
+export const DOC_EXTS = new Set(
+  (
+    'pdf doc docx dot dotx rtf txt md text pages numbers key xls xlsx xlsm csv ppt pptx pps ppsx ' +
+    'odt ods odp wpd wps tex epub mobi vcf ics'
+  ).split(' '),
+);
+/** Document formats saved as folders (packages); everything inside belongs to the document. */
+export const DOC_PACKAGE_EXTS = new Set('pages numbers key rtfd'.split(' '));
+/** The kinds the photo report and extract work with unless told otherwise. */
+export const MEDIA_KINDS = ['image', 'raw', 'video'];
+export const ALL_KINDS = [...MEDIA_KINDS, 'document', 'other'];
+// Finder and system clutter, never worth indexing.
+const JUNK_FILES = new Set(['.ds_store', 'icon\r', '.localized', 'thumbs.db', 'desktop.ini']);
 
 /** Extensions exifr can read capture date / camera from. */
 export const EXIF_EXTS = new Set(
@@ -16,18 +29,38 @@ export const EXIF_EXTS = new Set(
 );
 
 /**
+ * @typedef {'image' | 'raw' | 'video' | 'document' | 'other'} FileKind
+ */
+
+/**
  * @param {string} name file name
- * @param {{ videos?: boolean }} [opts]
- * @returns {{ ext: string, kind: 'image' | 'raw' | 'video' } | null}
+ * @param {{ videos?: boolean, documents?: boolean, all?: boolean }} [opts]
+ *   documents: also index documents; all: index every file (implies documents)
+ * @returns {{ ext: string, kind: FileKind } | null}
  */
 export function classifyFile(name, opts = {}) {
   if (name.startsWith('._')) return null; // AppleDouble resource forks
+  if (opts.all && JUNK_FILES.has(name.toLowerCase())) return null;
   const ext = path.extname(name).slice(1).toLowerCase();
-  if (!ext) return null;
   if (IMAGE_EXTS.has(ext)) return { ext, kind: 'image' };
   if (RAW_EXTS.has(ext)) return { ext, kind: 'raw' };
-  if (opts.videos !== false && VIDEO_EXTS.has(ext)) return { ext, kind: 'video' };
+  if (VIDEO_EXTS.has(ext)) {
+    if (opts.videos !== false) return { ext, kind: 'video' };
+    return opts.all ? { ext, kind: 'other' } : null;
+  }
+  if ((opts.documents || opts.all) && DOC_EXTS.has(ext)) return { ext, kind: 'document' };
+  if (opts.all) return { ext, kind: 'other' };
   return null;
+}
+
+/**
+ * True for document packages such as "Report.pages" (a folder in Finder's
+ * eyes is one document).
+ *
+ * @param {string} name directory name
+ */
+export function isDocumentPackage(name) {
+  return DOC_PACKAGE_EXTS.has(path.extname(name).slice(1).toLowerCase());
 }
 
 /**
@@ -206,4 +239,22 @@ export function isExcluded(relpath, excludes) {
     const dir = parts.slice(0, i + 1).join('/');
     return excludes.some((re) => re.test(dir));
   });
+}
+
+/**
+ * Validate a list of kinds. Photos, RAW and video unless told otherwise;
+ * "all" means no filter (returns null).
+ *
+ * @param {string[] | undefined} kinds
+ * @returns {string[] | null}
+ */
+export function resolveKinds(kinds) {
+  const list = kinds?.length ? kinds : MEDIA_KINDS;
+  if (list.includes('all')) return null;
+  for (const k of list) {
+    if (!ALL_KINDS.includes(k)) {
+      throw new Error(`Unknown kind "${k}": use ${[...ALL_KINDS, 'all'].join(', ')}`);
+    }
+  }
+  return list;
 }

@@ -3,7 +3,7 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { pipeline } from 'node:stream/promises';
-import { globToRegExp, isExcluded } from './classify.js';
+import { globToRegExp, isExcluded, resolveKinds } from './classify.js';
 import { mountRoot } from './config.js';
 import { mountApfsSnapshot, unmountPath } from './mount.js';
 
@@ -57,7 +57,8 @@ function trimSlashes(s) {
  * @param {number} bundleId
  * @param {string} bundleName
  * @param {{ bundle: string | null, prefix: string }[]} selection
- * @param {{ originalsOnly?: boolean, videos?: boolean, excludes?: string[] }} [opts]
+ * @param {{ originalsOnly?: boolean, videos?: boolean, excludes?: string[], kinds?: string[] }} [opts]
+ *   kinds: file kinds to include (default photos, RAW and video; "all" for everything)
  */
 export function selectFiles(db, bundleId, bundleName, selection, opts = {}) {
   const prefixes = selection
@@ -71,6 +72,7 @@ export function selectFiles(db, bundleId, bundleName, selection, opts = {}) {
      ORDER BY f.first_snapshot_id, f.relpath`,
   );
   const excludes = (opts.excludes ?? []).map(globToRegExp);
+  const kinds = resolveKinds(opts.kinds);
   /** @type {Map<number, any>} */
   const byId = new Map();
   for (const prefix of prefixes) {
@@ -82,6 +84,7 @@ export function selectFiles(db, bundleId, bundleName, selection, opts = {}) {
       if (isExcluded(row.relpath, excludes)) continue;
       if (opts.originalsOnly && row.role === 'edited') continue;
       if (opts.videos === false && row.kind === 'video') continue;
+      if (kinds && !kinds.includes(row.kind)) continue;
       byId.set(row.id, row);
     }
   }
@@ -123,6 +126,19 @@ export function assertSafeTarget(target, forbidden) {
  *
  * @param {string} file
  */
+/**
+ * Whether a file still is the version the index recorded. Compares the
+ * millisecond time the way `scan` stores it, cut from the nanosecond time of a
+ * bigint stat: the plain stat's fractional mtimeMs can round up to the next
+ * millisecond (…661.99999994 becomes …662) and miss a file that never changed.
+ *
+ * @param {import('node:fs').BigIntStats} st  from lstat(path, { bigint: true })
+ * @param {{ size: number, mtime_ms: number }} f  file row
+ */
+export function sameAsIndexed(st, f) {
+  return Number(st.size) === f.size && Number(st.mtimeMs) === f.mtime_ms;
+}
+
 export async function sha256File(file) {
   const h = crypto.createHash('sha256');
   await pipeline(fs.createReadStream(file, { flags: 'r' }), h);
@@ -183,6 +199,37 @@ function numbered(dest, n) {
 }
 
 /**
+ * Where one snapshot's files are: the dated folder of an HFS+ backup, or an
+ * APFS snapshot mounted read-only (ourMount is set when we mounted it, so the
+ * caller can unmount it when done).
+ *
+ * @param {Attachment} att
+ * @param {{ machine: string, snapshot_name: string, apfs_name: string | null }} row
+ * @returns {Promise<{ root: string, ourMount: string | null }>}
+ */
+export async function snapshotRoot(att, row) {
+  if (att.format === 'apfs') {
+    const m = await mountApfsSnapshot(att, {
+      machine: row.machine,
+      name: row.snapshot_name,
+      apfsName: row.apfs_name,
+      takenAt: null,
+      root: null,
+    });
+    return { root: m.root, ourMount: m.mountedByUs ? m.mountPoint : null };
+  }
+  return {
+    root: path.join(
+      /** @type {string} */ (att.mountPoint),
+      'Backups.backupdb',
+      row.machine,
+      row.snapshot_name,
+    ),
+    ourMount: null,
+  };
+}
+
+/**
  * @typedef {object} ExtractOptions
  * @property {string} target
  * @property {boolean} [dryRun]
@@ -236,29 +283,7 @@ export async function extractFiles(db, att, files, opts) {
 
   for (const [, group] of bySnap) {
     if (opts.signal?.aborted) break;
-    const first = group[0];
-    /** @type {string} */
-    let root;
-    /** @type {string | null} */
-    let ourMount = null;
-    if (att.format === 'apfs') {
-      const m = await mountApfsSnapshot(att, {
-        machine: first.machine,
-        name: first.snapshot_name,
-        apfsName: first.apfs_name,
-        takenAt: null,
-        root: null,
-      });
-      root = m.root;
-      if (m.mountedByUs) ourMount = m.mountPoint;
-    } else {
-      root = path.join(
-        /** @type {string} */ (att.mountPoint),
-        'Backups.backupdb',
-        first.machine,
-        first.snapshot_name,
-      );
-    }
+    const { root, ourMount } = await snapshotRoot(att, group[0]);
     try {
       for (const f of group) {
         if (opts.signal?.aborted) break;
@@ -292,11 +317,12 @@ export async function extractFiles(db, att, files, opts) {
  * @returns {Promise<'copied' | 'skipped'>}
  */
 async function extractOne(f, src, baseDest, q) {
-  const st = await fsp.lstat(src);
-  if (!st.isFile()) throw new Error('source is not a regular file');
-  if (st.size !== f.size || Math.floor(st.mtimeMs) !== f.mtime_ms) {
+  const big = await fsp.lstat(src, { bigint: true });
+  if (!big.isFile()) throw new Error('source is not a regular file');
+  if (!sameAsIndexed(big, f)) {
     throw new Error('source no longer matches the index (size/mtime changed); re-run scan');
   }
+  const st = await fsp.lstat(src);
   for (let n = 0; n < 1000; n++) {
     const dest = numbered(baseDest, n);
     const prior = /** @type {any} */ (q.recorded.get(f.id, dest));

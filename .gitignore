@@ -163,4 +163,5 @@ tmphotos-report.html
 *.sqlite-shm
 selection.txt
 .DS_Store
-.claude/
+.claude/*
+!.claude/skills/

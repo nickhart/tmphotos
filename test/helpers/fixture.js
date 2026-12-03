@@ -67,6 +67,10 @@ export function createTmBundle(dir) {
     put(`${HOME}/Desktop/tiny.png`, Buffer.alloc(100)); // below --min-size
     put(`${HOME}/Movies/clip.mov`, crypto.randomBytes(pad)); // video
     put(`${HOME}/Documents/notes.txt`, Buffer.alloc(pad)); // not media
+    put(`${HOME}/Documents/Report.pages/Index.xml`, Buffer.alloc(pad)); // document package
+    put(`${HOME}/Documents/Report.pages/Data/blob.dat`, Buffer.alloc(pad));
+    put(`${HOME}/Documents/archive.zip`, Buffer.alloc(pad)); // "other" with --all-files
+    put(`${HOME}/Documents/.DS_Store`, Buffer.alloc(pad)); // Finder clutter: never indexed
     put(`${HOME}/Pictures/._IMG_0001.jpg`, Buffer.alloc(pad)); // AppleDouble: skipped
 
     // Snapshot 2: hard-link everything, then change things.
