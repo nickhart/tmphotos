@@ -130,6 +130,7 @@ status.
 | ------------------- | -------------------------------------------------------------------------------------- |
 | `--snapshot <name>` | Make one snapshot browsable: `latest`, a full name, or a date prefix such as `2021-03` |
 | `--open`            | Open the backup, or the `--snapshot`, in Finder                                        |
+| `--reveal <path>`   | With `--snapshot`: show this file (path inside the snapshot) in Finder                 |
 | `--password-stdin`  | Read the encryption password from stdin                                                |
 | `--json`            | Machine-readable output                                                                |
 
@@ -231,6 +232,29 @@ For every file `extract`:
 Re-running is safe: files already extracted are skipped. If a different file already has the
 same name (e.g. two versions of `IMG_0002.jpg` from different snapshots) the newcomer becomes
 `IMG_0002 (1).jpg`. `extract` checks free space on the target before it starts.
+
+### `tmphotos find <pattern>`
+
+Searches the index by path or name and lists which backups hold each file, and in which
+snapshots. It reads only the index, so the backups don't need to be reachable, until you open one.
+
+```bash
+tmphotos find "Resume"                     # anywhere in the path, ignoring case
+tmphotos find "*Kodak*/*.jpg"              # * matches anything, slashes included; ? one character
+tmphotos find "~/Documents/Taxes"          # a home folder in every backup, whatever the user name
+tmphotos find "IMG_3958" --open 4          # attach result 4's backup read-only, show the file in Finder
+```
+
+| Option            | Description                                                      |
+| ----------------- | ---------------------------------------------------------------- |
+| `--backup <name>` | Only search this backup (part of its name)                       |
+| `--limit <n>`     | Show at most this many files (default 100)                       |
+| `--open <n>`      | Attach the backup holding result `n` and show the file in Finder |
+| `--json`          | Machine-readable output                                          |
+
+Each file is listed once per version (path, size and date), with whether triage keeps it, and a
+numbered line per backup that holds it. The backup stays attached after `--open` so you can look
+around; run `tmphotos unmount --all` when done.
 
 ### `tmphotos unmount [bundle]` (alias `detach`)
 

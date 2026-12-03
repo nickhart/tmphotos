@@ -15,6 +15,7 @@ import {
   resolveBundlePath,
 } from './mount.js';
 import { run } from './exec.js';
+import { findFiles } from './find.js';
 import { scanBundle, registerSnapshots } from './scan.js';
 import { renderReport, formatBytes, summary } from './report.js';
 import {
@@ -165,6 +166,58 @@ async function ensureAttached(db, bundle, opts) {
   };
 }
 
+/**
+ * Attach a bundle read-only (left attached for browsing), optionally make one
+ * snapshot browsable, and optionally show it, or a file in it, in Finder.
+ *
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {string} bundle
+ * @param {{ snapshot?: string, machine?: string, reveal?: string, open?: boolean, password?: string }} opts
+ */
+async function browseBackup(db, bundle, opts) {
+  assertFullDiskAccess();
+  const att = await attach(db, bundle, { password: opts.password });
+  let snaps;
+  /** @type {{ name: string, path: string, revealed: string | null } | null} */
+  let browse = null;
+  try {
+    const listed = await listSnapshots(att);
+    snaps = registerSnapshots(db, att.bundle.id, listed);
+    if (opts.snapshot) {
+      const want = opts.snapshot;
+      const snap =
+        listed.find((s) => s.name === want && (!opts.machine || s.machine === opts.machine)) ??
+        pickSnapshot(listed, want);
+      const where = att.format === 'apfs' ? (await mountApfsSnapshot(att, snap)).root : snap.root;
+      browse = { name: snap.name, path: /** @type {string} */ (where), revealed: null };
+    }
+  } catch (e) {
+    if (!att.reused) await detach(db, att.bundle.path).catch(() => {});
+    throw e;
+  }
+  if (browse && opts.reveal) {
+    const file = path.join(browse.path, opts.reveal);
+    if (fs.existsSync(file)) {
+      await run('open', ['-R', file]);
+      browse.revealed = file;
+    } else {
+      // Not in this snapshot (moved or renamed later): open the nearest folder that exists.
+      let dir = path.dirname(file);
+      while (dir.length > browse.path.length && !fs.existsSync(dir)) dir = path.dirname(dir);
+      await run('open', [dir]);
+      browse.revealed = dir;
+    }
+  } else if (opts.open) {
+    const openPath =
+      browse?.path ??
+      (att.format === 'hfs' && att.mountPoint
+        ? path.join(att.mountPoint, 'Backups.backupdb')
+        : att.mountPoint);
+    if (openPath) await run('open', [openPath]);
+  }
+  return { att, snaps, browse };
+}
+
 async function readStdin() {
   const chunks = [];
   for await (const c of process.stdin) chunks.push(c);
@@ -204,35 +257,22 @@ export function buildProgram() {
       'also make one snapshot browsable: "latest", a name, or a date prefix such as 2021-03',
     )
     .option('--open', 'open the backup (or the --snapshot) in Finder')
+    .option(
+      '--reveal <path>',
+      'with --snapshot: show this file (path inside the snapshot) in Finder',
+    )
     .option('--password-stdin', 'read the encryption password from stdin')
     .option('--json', 'print JSON')
     .action(async (bundle, opts, cmd) => {
       const db = dbFrom(cmd);
-      assertFullDiskAccess();
+      if (opts.reveal && !opts.snapshot) throw new Error('--reveal needs --snapshot');
       const password = opts.passwordStdin ? await readStdin() : undefined;
-      const att = await attach(db, bundle, { password });
-      let snaps;
-      /** @type {{ name: string, path: string } | null} */
-      let browse = null;
-      try {
-        const listed = await listSnapshots(att);
-        snaps = registerSnapshots(db, att.bundle.id, listed);
-        if (opts.snapshot) {
-          const snap = pickSnapshot(listed, opts.snapshot);
-          const where =
-            att.format === 'apfs' ? (await mountApfsSnapshot(att, snap)).root : snap.root;
-          browse = { name: snap.name, path: /** @type {string} */ (where) };
-        }
-      } catch (e) {
-        if (!att.reused) await detach(db, att.bundle.path).catch(() => {});
-        throw e;
-      }
-      const openPath =
-        browse?.path ??
-        (att.format === 'hfs' && att.mountPoint
-          ? path.join(att.mountPoint, 'Backups.backupdb')
-          : att.mountPoint);
-      if (opts.open && openPath) await run('open', [openPath]);
+      const { att, snaps, browse } = await browseBackup(db, bundle, {
+        snapshot: opts.snapshot,
+        reveal: opts.reveal,
+        open: opts.open,
+        password,
+      });
       if (opts.json) {
         out(JSON.stringify({ ...att, snapshots: snaps, browse }, null, 2));
         return;
@@ -251,6 +291,7 @@ export function buildProgram() {
         );
       }
       if (browse) out(`Snapshot ${browse.name} is at: ${browse.path}`);
+      if (browse?.revealed) out(`Shown in Finder: ${browse.revealed}`);
       else if (att.format === 'apfs') {
         out('To browse a snapshot, run again with --snapshot latest (or a date) and --open.');
       }
@@ -529,6 +570,82 @@ export function buildProgram() {
             (left ? `\n${n(left)} files still to copy; run the same command again to resume.` : ''),
         );
       }
+    });
+
+  program
+    .command('find')
+    .description(
+      'search the index by path or name and show which backups hold each file; --open shows one in Finder',
+    )
+    .argument(
+      '<pattern>',
+      'text or wildcards anywhere in the path ("Resume", "*Kodak*/*.jpg"), or a home path ("~/Documents/Taxes*")',
+    )
+    .option('--backup <name>', 'only this backup (part of its name)')
+    .addOption(
+      new Option('--limit <n>', 'show at most this many files')
+        .default(100)
+        .argParser(parsePositiveInt),
+    )
+    .addOption(
+      new Option(
+        '--open <n>',
+        'attach the backup holding result <n> read-only and show the file in Finder',
+      ).argParser(parsePositiveInt),
+    )
+    .option('--json', 'print JSON')
+    .action(async (pattern, opts, cmd) => {
+      const db = dbFrom(cmd);
+      classifyIfNeeded(db);
+      const res = findFiles(db, pattern, {
+        limit: opts.open ? Math.max(opts.limit, opts.open) : opts.limit,
+        backup: opts.backup,
+      });
+      if (opts.open) {
+        const hit = res.groups.flatMap((g) => g.hits).find((h) => h.n === opts.open);
+        if (!hit) throw new Error(`No result ${opts.open}; this search has ${res.files}.`);
+        err(`Opening ${hit.relpath}\n  in ${hit.bundle}, snapshot ${hit.snapshot} (read-only)…`);
+        const { browse } = await browseBackup(db, hit.bundlePath, {
+          snapshot: hit.snapshot,
+          machine: hit.machine,
+          reveal: hit.relpath,
+        });
+        out(`Shown in Finder: ${browse?.revealed}`);
+        out('When done: tmphotos unmount --all');
+        return;
+      }
+      if (opts.json) {
+        out(JSON.stringify(res, null, 2));
+        return;
+      }
+      if (!res.files) {
+        out(`Nothing in the index matches "${pattern}".`);
+        process.exitCode = 1;
+        return;
+      }
+      const n = (/** @type {number} */ x) => x.toLocaleString('en-US');
+      for (const g of res.groups) {
+        const when = new Date(g.mtimeMs).toISOString().slice(0, 10);
+        const verdict = g.action ? `, ${g.action}${g.category ? ` (${g.category})` : ''}` : '';
+        out(`${g.path}`);
+        out(`    ${formatBytes(g.size)}, modified ${when}${verdict}`);
+        for (const h of g.hits) {
+          const range =
+            h.snapshots > 1
+              ? `snapshots ${h.firstSnapshot} to ${h.snapshot}`
+              : `snapshot ${h.snapshot}`;
+          out(`    [${h.n}] ${h.bundle}, ${range}`);
+        }
+      }
+      out('');
+      out(
+        `${n(res.files)}${res.more ? '+' : ''} file${res.files === 1 ? '' : 's'} in ${n(res.backups)} backup${res.backups === 1 ? '' : 's'}` +
+          (res.more
+            ? ` (showing the first ${n(opts.limit)}; narrow the search or raise --limit)`
+            : '') +
+          '.',
+      );
+      out(`To look at one in Finder: tmphotos find ${JSON.stringify(pattern)} --open <number>`);
     });
 
   program
