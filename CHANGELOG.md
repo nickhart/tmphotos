@@ -39,6 +39,8 @@ All notable changes to this project are documented here. The format follows
 - `scan` ends with a warning listing paths it could not read, instead of only counting errors.
 - `scan` stops when the backup becomes unreachable mid-walk (share dropped, Mac slept, I/O
   error) instead of marking the snapshot done with folders missing; rerunning resumes it.
+- `consolidate` and `extract` no longer reject an unchanged file whose modification time is a
+  hair under the next millisecond: they compare times the way `scan` records them.
 - Triage no longer treats `.erf` files without camera data (game archives) as raw photos.
 - Face-thumbnail crops inside Photos libraries are no longer indexed.
 - `report --bundle` now limits the totals and library list to that bundle too.

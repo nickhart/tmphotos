@@ -126,6 +126,19 @@ export function assertSafeTarget(target, forbidden) {
  *
  * @param {string} file
  */
+/**
+ * Whether a file still is the version the index recorded. Compares the
+ * millisecond time the way `scan` stores it, cut from the nanosecond time of a
+ * bigint stat: the plain stat's fractional mtimeMs can round up to the next
+ * millisecond (…661.99999994 becomes …662) and miss a file that never changed.
+ *
+ * @param {import('node:fs').BigIntStats} st  from lstat(path, { bigint: true })
+ * @param {{ size: number, mtime_ms: number }} f  file row
+ */
+export function sameAsIndexed(st, f) {
+  return Number(st.size) === f.size && Number(st.mtimeMs) === f.mtime_ms;
+}
+
 export async function sha256File(file) {
   const h = crypto.createHash('sha256');
   await pipeline(fs.createReadStream(file, { flags: 'r' }), h);
@@ -304,11 +317,12 @@ export async function extractFiles(db, att, files, opts) {
  * @returns {Promise<'copied' | 'skipped'>}
  */
 async function extractOne(f, src, baseDest, q) {
-  const st = await fsp.lstat(src);
-  if (!st.isFile()) throw new Error('source is not a regular file');
-  if (st.size !== f.size || Math.floor(st.mtimeMs) !== f.mtime_ms) {
+  const big = await fsp.lstat(src, { bigint: true });
+  if (!big.isFile()) throw new Error('source is not a regular file');
+  if (!sameAsIndexed(big, f)) {
     throw new Error('source no longer matches the index (size/mtime changed); re-run scan');
   }
+  const st = await fsp.lstat(src);
   for (let n = 0; n < 1000; n++) {
     const dest = numbered(baseDest, n);
     const prior = /** @type {any} */ (q.recorded.get(f.id, dest));

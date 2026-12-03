@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { MEDIA_KINDS } from './classify.js';
-import { copyVerified, sha256File, snapshotRoot } from './extract.js';
+import { copyVerified, sameAsIndexed, sha256File, snapshotRoot } from './extract.js';
 import { unmountPath } from './mount.js';
 import { SOURCE_LOST } from './scan.js';
 
@@ -451,11 +451,12 @@ export async function runConsolidation(db, target, opts) {
  * @returns {Promise<'copied' | 'linked' | 'same'>}
  */
 async function copyOne(db, q, target, f, src) {
-  const st = await fsp.lstat(src);
-  if (!st.isFile()) throw new Error('source is not a regular file');
-  if (st.size !== f.size || Math.floor(st.mtimeMs) !== f.mtime_ms) {
+  const big = await fsp.lstat(src, { bigint: true });
+  if (!big.isFile()) throw new Error('source is not a regular file');
+  if (!sameAsIndexed(big, f)) {
     throw new Error('source no longer matches the index (size or date changed)');
   }
+  const st = await fsp.lstat(src);
   const abs = path.join(target, f.dest);
   await fsp.rm(`${abs}.tmphotos-partial`, { force: true });
   /** @type {string} */
