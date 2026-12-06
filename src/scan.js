@@ -1,8 +1,26 @@
 import fsp from 'node:fs/promises';
 import path from 'node:path';
-import { classifyFile, libraryKind, libraryRole, shouldSkipDir } from './classify.js';
+import {
+  MEDIA_KINDS,
+  classifyFile,
+  isDocumentPackage,
+  libraryKind,
+  libraryRole,
+  shouldSkipDir,
+} from './classify.js';
 import { readExif } from './exif.js';
 import { fullDiskAccessError, listSnapshots, mountApfsSnapshot, unmountPath } from './mount.js';
+
+/** Unreadable paths remembered per snapshot, to report without unbounded memory. */
+const MAX_UNREADABLE = 1000;
+/**
+ * Errors that mean the backup as a whole is unreachable, not that one folder
+ * is unreadable. EIO is also what a failing disk returns; stopping is right
+ * then too, rather than reading on.
+ */
+export const SOURCE_LOST = new Set(['EIO', 'ENXIO', 'ENOTCONN', 'ETIMEDOUT', 'ESTALE', 'ENODEV']);
+/** Unreadable paths listed in the end-of-scan warning. */
+const SHOW_UNREADABLE = 10;
 
 /** @typedef {import('node:sqlite').DatabaseSync} DatabaseSync */
 /** @typedef {import('./mount.js').Attachment} Attachment */
@@ -16,7 +34,9 @@ import { fullDiskAccessError, listSnapshots, mountApfsSnapshot, unmountPath } fr
  * @property {number} [concurrency]   parallel directory listings (default 8)
  * @property {boolean} [exif]         read EXIF for new files (default true)
  * @property {boolean} [videos]       index videos too (default true)
- * @property {number} [minSize]       ignore smaller files, bytes (default 10 KiB)
+ * @property {boolean} [documents]    also index documents (PDF, Word, Pages, spreadsheets, text)
+ * @property {boolean} [all]          index every file outside skipped folders (implies documents)
+ * @property {number} [minSize]       ignore smaller photos and videos, bytes (default 10 KiB)
  * @property {boolean} [includeSystem] descend into /System, ~/Library, etc.
  * @property {RegExp[]} [excludes]    relpath patterns to skip
  * @property {boolean} [fastApfs]     skip APFS dirs whose inode+mtime were already walked
@@ -76,6 +96,14 @@ export async function scanBundle(db, att, opts = {}) {
   if (opts.only?.length) selected = all.filter((s) => opts.only?.includes(s.name));
   if (opts.latest) selected = selected.slice(-1);
   const todo = selected.filter((s) => opts.rescan || s.status !== 'done');
+  if (opts.rescan && todo.length) {
+    // Directories walked by an earlier scan would otherwise be skipped as
+    // "already walked", so a rescan would find nothing new. Forget them, and
+    // the status of the snapshots being rescanned, so they're walked afresh.
+    db.prepare('DELETE FROM walked_dirs WHERE bundle_id = ?').run(att.bundle.id);
+    const reset = db.prepare("UPDATE snapshots SET status = 'pending' WHERE id = ?");
+    for (const s of todo) reset.run(s.id);
+  }
   log(
     `${all.length} snapshot(s) in bundle, ${selected.length} selected, ` +
       `${selected.length - todo.length} already scanned, ${todo.length} to scan`,
@@ -104,7 +132,43 @@ export async function scanBundle(db, att, opts = {}) {
       if (ourMount) await unmountPath(ourMount).catch(() => {});
     }
   }
+  reportUnreadable(results, log);
   return { snapshots: all.length, scanned: results, aborted: Boolean(opts.signal?.aborted) };
+}
+
+/**
+ * Warn about paths that couldn't be read, so missing folders aren't silent.
+ * The same folder usually fails in every snapshot, so list each path once.
+ *
+ * @param {{ snapshot: string, unreadable: Map<string, string> }[]} results
+ * @param {(msg: string) => void} log
+ */
+export function reportUnreadable(results, log) {
+  /** @type {Map<string, { code: string, snapshots: number }>} */
+  const paths = new Map();
+  for (const r of results) {
+    for (const [p, code] of r.unreadable) {
+      const seen = paths.get(p);
+      if (seen) seen.snapshots++;
+      else paths.set(p, { code, snapshots: 1 });
+    }
+  }
+  if (!paths.size) return;
+  const counts = new Map();
+  for (const { code } of paths.values()) counts.set(code, (counts.get(code) ?? 0) + 1);
+  const byCode = [...counts].map(([code, n]) => `${n} ${code}`).join(', ');
+  log(
+    `Warning: ${paths.size} path(s) could not be read (${byCode}); their contents are not indexed:`,
+  );
+  const sorted = [...paths].sort(
+    (a, b) => b[1].snapshots - a[1].snapshots || a[0].localeCompare(b[0]),
+  );
+  for (const [p, { code, snapshots }] of sorted.slice(0, SHOW_UNREADABLE)) {
+    log(
+      `  ${code}  ${p || '(snapshot root)'}  (${snapshots} snapshot${snapshots === 1 ? '' : 's'})`,
+    );
+  }
+  if (paths.size > SHOW_UNREADABLE) log(`  ... and ${paths.size - SHOW_UNREADABLE} more`);
 }
 
 /**
@@ -162,6 +226,29 @@ export async function scanSnapshot(db, att, snap, root, opts = {}) {
   };
 
   const stats = { dirs: 0, filesSeen: 0, filesNew: 0, dirsSkipped: 0, errors: 0 };
+  /** @type {Map<string, string>} relpath -> error code, for paths that couldn't be read */
+  const unreadable = new Map();
+  /**
+   * @param {string[]} parts
+   * @param {unknown} err
+   */
+  const failed = (parts, err) => {
+    const code = /** @type {any} */ (err)?.code;
+    if (SOURCE_LOST.has(code)) {
+      // The backup itself went away (network share dropped, Mac slept, disk
+      // failed). Stop instead of finishing the snapshot with folders missing:
+      // it stays 'scanning' and is walked again on the next run.
+      throw new Error(
+        `Lost access to the backup while reading ${parts.join('/')} (${code}). ` +
+          'Check the share is mounted and run the same command again to resume.',
+        { cause: err },
+      );
+    }
+    stats.errors++;
+    if (unreadable.size < MAX_UNREADABLE) {
+      unreadable.set(parts.join('/'), /** @type {any} */ (err)?.code ?? 'error');
+    }
+  };
   const progress = (done = false) =>
     opts.onProgress?.({
       snapshot: snap.machine ? `${snap.machine}/${snap.name}` : snap.name,
@@ -196,7 +283,15 @@ export async function scanSnapshot(db, att, snap, root, opts = {}) {
     return /** @type {number} */ (/** @type {any} */ (q.getLib.get(bundleId, relpath)).id);
   };
 
-  /** @typedef {{ abs: string, parts: string[], lib: { id: number, depth: number } | null }} Task */
+  const wantDocs = Boolean(opts.documents || opts.all);
+
+  /**
+   * @typedef {object} Task
+   * @property {string} abs
+   * @property {string[]} parts
+   * @property {{ id: number, depth: number } | null} lib  enclosing photo library
+   * @property {boolean} [pkg]  inside a document package such as Report.pages
+   */
   /** @type {Task[]} */
   const queue = [{ abs: root, parts: [], lib: null }];
   let active = 0;
@@ -214,7 +309,7 @@ export async function scanSnapshot(db, att, snap, root, opts = {}) {
         }
         throw err;
       }
-      stats.errors++;
+      failed(task.parts, err);
       return;
     }
     stats.dirs++;
@@ -241,8 +336,11 @@ export async function scanSnapshot(db, att, snap, root, opts = {}) {
    * @param {string[]} parts
    */
   const handleDir = async (parent, name, abs, parts) => {
-    const kind = parent.lib ? null : libraryKind(name);
-    if (parent.lib) {
+    const kind = parent.lib || parent.pkg ? null : libraryKind(name);
+    const pkg = Boolean(parent.pkg || (wantDocs && !parent.lib && isDocumentPackage(name)));
+    if (parent.pkg) {
+      // Keep everything inside a document package.
+    } else if (parent.lib) {
       if (shouldSkipDir(parts.slice(parent.lib.depth), { insideLibrary: true })) return;
     } else if (
       !kind &&
@@ -256,8 +354,8 @@ export async function scanSnapshot(db, att, snap, root, opts = {}) {
       let st;
       try {
         st = await fsp.lstat(abs, { bigint: true });
-      } catch {
-        stats.errors++;
+      } catch (err) {
+        failed(parts, err);
         return;
       }
       const ino = st.ino;
@@ -271,7 +369,7 @@ export async function scanSnapshot(db, att, snap, root, opts = {}) {
       q.markWalked.run(bundleId, ino, mtime, snapId);
       pending++;
     }
-    queue.push({ abs, parts, lib });
+    queue.push({ abs, parts, lib, pkg });
   };
 
   /**
@@ -281,24 +379,33 @@ export async function scanSnapshot(db, att, snap, root, opts = {}) {
    * @param {string[]} parts
    */
   const handleFile = async (parent, name, abs, parts) => {
-    const c = classifyFile(name, { videos: opts.videos });
+    let c;
+    if (parent.lib) c = classifyFile(name, { videos: opts.videos });
+    else if (parent.pkg) {
+      const any = classifyFile(name, { all: true });
+      c = any && { ext: any.ext, kind: /** @type {const} */ ('document') };
+    } else
+      c = classifyFile(name, { videos: opts.videos, documents: opts.documents, all: opts.all });
     if (!c) return;
+    const media = MEDIA_KINDS.includes(c.kind);
     let st;
     try {
       st = await fsp.lstat(abs, { bigint: true });
-    } catch {
-      stats.errors++;
+    } catch (err) {
+      failed(parts, err);
       return;
     }
     const size = Number(st.size);
-    if (size < minSize) return;
+    if (size === 0 || (media && size < minSize)) return;
     stats.filesSeen++;
     const ino = st.ino;
     const mtime = Number(st.mtimeMs);
     if (q.fileExists.get(bundleId, ino, size, mtime)) return;
-    const exif = wantExif
-      ? await readExif(abs, c.ext)
-      : { status: 'skipped', date: null, make: null, model: null };
+    const exif = !media
+      ? { status: null, date: null, make: null, model: null }
+      : wantExif
+        ? await readExif(abs, c.ext)
+        : { status: 'skipped', date: null, make: null, model: null };
     const relpath = parts.join('/');
     const role = parent.lib ? libraryRole(parts.slice(parent.lib.depth)) : null;
     const res = q.insertFile.run(
@@ -370,5 +477,5 @@ export async function scanSnapshot(db, att, snap, root, opts = {}) {
   );
   db.exec('COMMIT');
   progress(true);
-  return { snapshot: snap.name, finished, ...stats };
+  return { snapshot: snap.name, finished, ...stats, unreadable };
 }

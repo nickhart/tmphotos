@@ -2,7 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import path from 'node:path';
 import fs from 'node:fs';
 
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 3;
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS meta (
@@ -72,7 +72,7 @@ CREATE TABLE IF NOT EXISTS files (
   folder            TEXT NOT NULL,  -- dirname(relpath)
   name              TEXT NOT NULL,
   ext               TEXT NOT NULL,
-  kind              TEXT NOT NULL,  -- image | raw | video
+  kind              TEXT NOT NULL,  -- image | raw | video | document | other
   library_id        INTEGER REFERENCES libraries(id),
   role              TEXT,           -- original | edited (inside libraries)
   first_snapshot_id INTEGER NOT NULL REFERENCES snapshots(id),
@@ -103,7 +103,66 @@ CREATE TABLE IF NOT EXISTS extractions (
   extracted_at TEXT NOT NULL DEFAULT (datetime('now')),
   PRIMARY KEY (file_id, dest)
 );
+
+-- Triage decisions: keep or skip everything matching a pattern. Patterns are
+-- globs over home-relative keys ("~/Documents/Taxes", "~/**/node_modules"),
+-- so one decision covers that folder in every backup and snapshot.
+CREATE TABLE IF NOT EXISTS decisions (
+  id         INTEGER PRIMARY KEY,
+  pattern    TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  action     TEXT NOT NULL CHECK (action IN ('keep', 'skip')),
+  category   TEXT,
+  reason     TEXT,
+  decided_by TEXT NOT NULL DEFAULT 'user',   -- user | claude
+  decided_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- What triage makes of each file: its home-relative key, a category, and
+-- keep / skip / ask. Rebuilt by \`classify\` from the rules and decisions.
+CREATE TABLE IF NOT EXISTS classes (
+  file_id  INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
+  home_key TEXT NOT NULL,   -- "~/Documents/a.pdf" in a home folder, "/Users/Shared/x" elsewhere
+  category TEXT NOT NULL,
+  action   TEXT NOT NULL,   -- keep | skip | ask
+  source   TEXT NOT NULL    -- rule name, or "decision" when a decision applied
+);
+CREATE INDEX IF NOT EXISTS classes_key ON classes (home_key);
+
+-- \`consolidate\`: where each kept file goes in one merged folder tree, and
+-- what happened to it. Planned once per target so a stopped run resumes with
+-- the same names.
+CREATE TABLE IF NOT EXISTS consolidated (
+  target     TEXT NOT NULL,     -- absolute target directory
+  file_id    INTEGER NOT NULL REFERENCES files(id),
+  dest       TEXT,              -- path under target; null for status 'same'
+  status     TEXT NOT NULL,     -- planned | copied | linked | same | failed
+  source_id  INTEGER,           -- linked / same: the file whose copy it shares
+  sha256     TEXT,
+  error      TEXT,
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (target, file_id)
+);
+CREATE INDEX IF NOT EXISTS consolidated_sha ON consolidated (target, sha256);
 `;
+
+/**
+ * Add columns that CREATE TABLE IF NOT EXISTS can't add to an existing table.
+ *
+ * @param {DatabaseSync} db
+ */
+function migrate(db) {
+  const cols = /** @type {{ name: string }[]} */ (
+    db.prepare('PRAGMA table_info(bundles)').all()
+  ).map((c) => c.name);
+  // Bundles kept whole elsewhere (copied as-is): left out of consolidation.
+  if (!cols.includes('preserve')) {
+    db.exec('ALTER TABLE bundles ADD COLUMN preserve INTEGER NOT NULL DEFAULT 0');
+  }
+  db.prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)').run(
+    'schema_version',
+    String(SCHEMA_VERSION),
+  );
+}
 
 /**
  * Open (and migrate) the index database.
@@ -118,10 +177,7 @@ export function openDb(file) {
   db.exec('PRAGMA synchronous = NORMAL');
   db.exec('PRAGMA foreign_keys = ON');
   db.exec(SCHEMA);
-  db.prepare('INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)').run(
-    'schema_version',
-    String(SCHEMA_VERSION),
-  );
+  migrate(db);
   return db;
 }
 
@@ -146,7 +202,7 @@ export function tx(db, fn) {
 }
 
 /**
- * @typedef {{ id: number, path: string, name: string, format: string | null, volume_uuid: string | null }} BundleRow
+ * @typedef {{ id: number, path: string, name: string, format: string | null, volume_uuid: string | null, preserve?: number }} BundleRow
  */
 
 /**

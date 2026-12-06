@@ -17,6 +17,7 @@ const {
   copyVerified,
   assertSafeTarget,
   sha256File,
+  sameAsIndexed,
 } = await import('../src/extract.js');
 const { parseSize } = await import('../src/cli.js');
 
@@ -283,4 +284,15 @@ test('assertSafeTarget refuses paths inside the source', () => {
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('sameAsIndexed: a time just under the next millisecond still matches the index', () => {
+  // A real file from a backup: 661.999941 ms past the second. The plain stat's
+  // mtimeMs rounds to …662; scan stores …661.
+  const ns = 1639608518661999941n;
+  const st = /** @type {any} */ ({ size: 3198194n, mtimeMs: ns / 1_000_000n });
+  assert.equal(Math.floor(1639608518 * 1000 + 661999941 / 1e6), 1639608518662); // as Node computes it
+  assert.ok(sameAsIndexed(st, { size: 3198194, mtime_ms: 1639608518661 }));
+  assert.ok(!sameAsIndexed(st, { size: 3198194, mtime_ms: 1639608518662 }));
+  assert.ok(!sameAsIndexed(st, { size: 3198195, mtime_ms: 1639608518661 }));
 });
